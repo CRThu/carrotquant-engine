@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: Unit & Benchmark Tests
+    name: Unit & Integration Tests
     runs-on: ubuntu-latest
     strategy:
       matrix:

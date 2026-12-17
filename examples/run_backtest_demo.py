@@ -1,108 +1,141 @@
 """
-CarrotQuant 真实数据全流程回测 Demo 脚本
+CarrotQuant Engine 端到端研究闭环示例
 
-使用说明:
-演示如何装载 CarrotQuant 的真实 CSV / Parquet 行情与复权因子数据，
-运行 Numba 零开销 @strategy 策略，并输出回测报告与 Polars 交易日志。
+覆盖核心基本用法：
+1. 构建带 extra / events / fields 三模态的内存 Panel，并按板块回调推导涨跌停掩码；
+2. 路线 A（向量化）：动量因子 + check_lookahead 防未来自检 + analyze_signal 连续因子评估；
+3. 路线 B（状态机）：带冷却期的突破信号 generate_signal + analyze_signal 离散触发评估；
+4. 双路线回测：backtest_weights（top_k_weights）与 backtest_strategy（order_target_weights 批量下单）；
+5. 绩效归因 analyze_backtest + Agent Markdown 摘要 + 可选离线单文件 HTML 报告。
 """
 
-import sys
 from pathlib import Path
 import numpy as np
+import polars as pl
 
-# 将项目根目录添加到 sys.path
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from cq.engine import strategy, BarContext, Engine
-from cq.engine.feed import ColumnDataLoader
+import cq.engine as cqe
 
 
-def main():
-    print("=" * 70)
-    print(" [CarrotQuant] 1m+ 高性能 Numba 全市场事件驱动回测引擎 Demo 演示")
-    print("=" * 70)
+def build_demo_panel(n_steps: int = 120, n_symbols: int = 8, seed: int = 42) -> cqe.Panel:
+    rng = np.random.default_rng(seed)
+    day_ms = 86_400_000
+    dates = np.arange(n_steps, dtype=np.int64) * day_ms + 1_704_067_200_000
+    symbols = [f"sh.{600000 + i}" for i in range(n_symbols - 2)] + ["sz.300001", "sh.688001"]
 
-    # 1. 设置真实数据路径 (Storage Root 标准结构)
-    csv_kline_path = "data/csv/ashare.kline.1d.raw.baostock"
-    csv_adj_path = "data/csv/ashare.adj_factor.baostock"
-    
-    parquet_kline_path = "data/test_data_root/parquet/ashare.kline.1d.raw.baostock"
-    parquet_adj_path = "data/test_data_root/parquet/ashare.adj_factor.baostock"
+    rets = rng.normal(0.0008, 0.018, size=(n_steps, n_symbols))
+    close = 10.0 * np.cumprod(1.0 + rets, axis=0)
+    open_ = close * (1.0 + rng.normal(0.0, 0.004, size=(n_steps, n_symbols)))
+    high = np.maximum(open_, close) * 1.015
+    low = np.minimum(open_, close) * 0.985
+    volume = rng.uniform(500_000.0, 3_000_000.0, size=(n_steps, n_symbols))
+    benchmark = 3000.0 * np.cumprod(1.0 + np.mean(rets, axis=1))
 
-    # 判断优先使用真实 CSV 数据还是 Parquet 数据
-    if Path(parquet_kline_path).exists():
-        print(f" -> [Step 1] 装载真实 Parquet 行情与复权因子数据: {parquet_kline_path}")
-        data = ColumnDataLoader.load_parquet(
-            path=parquet_kline_path,
-            adj_factor_path=parquet_adj_path,
-            start_date="2024-01-01",
-            end_date="2024-12-31",
-        )
-    elif Path(csv_kline_path).exists():
-        print(f" -> [Step 1] 装载真实 CSV 行情与复权因子数据: {csv_kline_path}")
-        data = ColumnDataLoader.load_csv(
-            path=csv_kline_path,
-            adj_factor_path=csv_adj_path,
-            start_date="2024-01-01",
-            end_date="2024-12-31",
-        )
-    else:
-        raise FileNotFoundError("未找到真实数据目录，请检查 data/ 路径。")
+    # 扩展数值列 (extra)、静态行业表 (fields) 与离散事件表 (events)
+    pe = rng.uniform(8.0, 35.0, size=(n_steps, n_symbols))
+    fields_df = pl.DataFrame({
+        "symbol": symbols,
+        "industry": ["银行", "银行", "电子", "电子", "医药", "医药", "科技", "科技"],
+    })
+    events_df = pl.DataFrame({
+        "timestamp": [int(dates[20]), int(dates[50]), int(dates[80])],
+        "symbol": [symbols[0], symbols[2], symbols[6]],
+        "net_buy": [1.5e7, 2.2e7, -5.0e6],
+    })
 
-    print(" [OK] 行情装载与数据对齐成功!")
-    print(f"   - 时间步 (T): {data.n_steps} Bars (时间开端: {data.timestamps[0]} ~ {data.timestamps[-1]})")
-    print(f"   - 标的池 (N): {data.n_symbols} 只标的")
-    print(f"   - 2D 矩阵内存形态: {data.close.shape}, C-Contiguous={data.close.flags.c_contiguous}")
-
-    # 2. 定义双均线交叉选股策略 (使用 @strategy 装饰器)
-    @strategy
-    def dual_ma_cross_strategy(ctx: BarContext):
-        if ctx.step < 20:  # 预留 20 天计算均线
-            return
-
-        for i in range(ctx.n_symbols):
-            if not ctx.is_tradable[i]:
-                continue
-
-            # 读取该标的截至当前步 t 的后复权历史收盘价
-            history_close = ctx.adj.close_history[-20:, i]
-            if np.isnan(history_close).any():
-                continue
-
-            ma5 = np.mean(history_close[-5:])
-            ma20 = np.mean(history_close[-20:])
-
-            # 金叉买入 100 股
-            if ma5 > ma20 and ctx.positions[i] == 0:
-                ctx.buy(symbol_idx=i, amount=100)
-            # 死叉清仓卖出
-            elif ma5 < ma20 and ctx.positions[i] > 0:
-                ctx.sell(symbol_idx=i, amount=ctx.positions[i])
-
-    # 3. 初始化通用回测引擎
-    print("\n -> [Step 2] 初始化 CarrotQuant 事件驱动引擎...")
-    engine = Engine(
-        initial_cash=1_000_000.0,
-        fee_rate=0.0003,      # 佣金万三
-        min_fee=5.0,          # 最小佣金 5 元
-        stamp_duty=0.0005,    # 印花税千0.5
-        slippage=0.0001,      # 交易滑点万一
-        matching_mode="close",  # 字符串指定按收盘价撮合
+    panel = cqe.Panel(
+        dates=dates,
+        symbols=symbols,
+        open=open_,
+        high=high,
+        low=low,
+        close=close,
+        volume=volume,
+        benchmark=benchmark,
+        extra={"pe": pe},
+        events={"lhb": events_df},
+        fields={"info": fields_df},
     )
+    # 按板块代码自动区分主板 10% / 双创 20% 推导一字涨跌停掩码
+    can_buy, can_sell = cqe.infer_limit_masks(
+        panel,
+        limit_pct=lambda s: 0.198 if s.startswith(("sh.688", "sz.300", "sz.301")) else 0.098,
+    )
+    return panel.with_tradable(can_buy=can_buy, can_sell=can_sell)
 
-    # 4. 执行极速事件驱动回测
-    print(" -> [Step 3] 执行回测...")
-    results = engine.run(strategy=dual_ma_cross_strategy, data=data)
+
+def momentum_factor(panel: cqe.Panel) -> np.ndarray:
+    """向量化 5 日动量因子（严格仅使用历史与当前步后复权价）"""
+    out = np.full(panel.shape, np.nan, dtype=np.float64)
+    if panel.n_steps > 5:
+        out[5:] = panel.adj_close[5:] / panel.adj_close[:-5] - 1.0
+    return out
 
 
-    # 5. 输出分析结果
-    print("\n -> [Step 4] 回测结果分析与绩效报告:")
-    print(results.summary())
+def breakout_with_cooldown(ctx: cqe.SignalContext) -> np.ndarray:
+    """状态机循环信号：创 5 日新高 + 低估值过滤 + 3 日冷却期"""
+    cd = ctx.state.setdefault("cd", np.zeros(ctx.n_symbols, dtype=np.int64))
+    out = np.zeros(ctx.n_symbols, dtype=np.float64)
+    if ctx.step >= 5:
+        prev_high = np.nanmax(ctx.adj_high[-6:-1], axis=0)
+        low_pe = ctx["pe", -1] < 28.0
+        hit = (ctx.adj_close[-1] > prev_high) & low_pe & (cd == 0)
+        out[hit] = 1.0
+        ctx.state["cd"] = np.where(hit, 3, np.maximum(cd - 1, 0))
+    return out
 
-    print("\n -> 交易日志预览 (Polars DataFrame Top 10):")
-    print(results.trade_logs.head(10))
 
-    print("\n [DONE] Demo 演示运行完成!")
+def main() -> None:
+    panel = build_demo_panel()
+
+    # 0. 三模态统一取数与正/反查示意
+    tech_syms = panel.fields["info"].query(industry="科技")["symbol"].to_list()
+    print(f"[Fields 反查] 科技行业标的: {tech_syms}")
+    print(f"[Panel 索引] {tech_syms[0]} 末日收盘价: {panel['close', -1, tech_syms[0]]:.2f}\n")
+
+    # 1. 向量化信号：防未来自检 + 连续因子统计评估
+    score = cqe.check_lookahead(momentum_factor, panel, sample_steps=5)
+    sig_cont = cqe.analyze_signal(score, panel, mode="continuous", horizons=(1, 5, 10), quantiles=4)
+    print(sig_cont.to_markdown())
+    print()
+
+    # 2. 状态机循环信号：离散触发统计评估（含 MAE/MFE）
+    discrete_sig = cqe.generate_signal(breakout_with_cooldown, panel, default_value=0.0)
+    sig_disc = cqe.analyze_signal(discrete_sig, panel, mode="discrete", horizons=(1, 5, 10))
+    print(sig_disc.to_markdown())
+    print()
+
+    # 3. 路线 A：目标权重矩阵回测（每 5 日调仓 Top-3 等权）
+    weights = cqe.top_k_weights(score, k=3, rebalance_every=5)
+    bt_weights = cqe.backtest_weights(weights, panel, initial_cash=1_000_000.0, matching_mode="open")
+    metrics_w = cqe.analyze_backtest(bt_weights)
+    print(cqe.backtest_to_markdown(bt_weights, metrics_w, title="Route A: 5D Momentum Top-3 (Weights)"))
+    print()
+
+    # 4. 路线 B：事件循环策略回测（演示 BarContext.order_target_weights 宽标的池向量化下单）
+    def on_bar(ctx: cqe.BarContext) -> None:
+        if ctx.step < 5 or ctx.step % 5 != 0:
+            return
+        mom = ctx.adj_close[-1] / ctx.adj_close[-6] - 1.0
+        valid = np.isfinite(mom) & ctx.can_buy[-1]
+        w = np.zeros(ctx.n_symbols, dtype=np.float64)
+        idx = np.flatnonzero(valid)
+        if idx.size > 0:
+            top = idx[np.argsort(mom[idx])[-3:]]
+            w[top] = 1.0 / top.size
+        ctx.order_target_weights(w)
+
+    bt_strat = cqe.backtest_strategy(on_bar, panel, initial_cash=1_000_000.0, matching_mode="open")
+    metrics_s = cqe.analyze_backtest(bt_strat)
+    print(cqe.backtest_to_markdown(bt_strat, metrics_s, title="Route B: 5D Momentum Top-3 (Strategy)"))
+
+    # 5. 可选：导出单文件离线 HTML 报告
+    out_dir = Path("reports")
+    if out_dir.exists():
+        cqe.backtest_to_html(bt_weights, metrics_w, path=out_dir / "demo_backtest.html", title="5D Momentum Top-3")
+        cqe.signal_to_html(sig_cont, path=out_dir / "demo_signal.html", title="5D Momentum Factor")
+        print(f"\n已导出离线 HTML 报告至: {out_dir.resolve()}")
+    else:
+        print("\n提示：当前目录不存在 reports/，跳过 HTML 导出（创建 reports/ 后重跑即可生成）。")
 
 
 if __name__ == "__main__":
