@@ -4,7 +4,7 @@ CarrotQuant Engine (cq.engine)
 面向 Agent 信号发掘与轻量策略研究的防未来回测引擎。
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 from cq.engine.api import (
     BacktestRun,
