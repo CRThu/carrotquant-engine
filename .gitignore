@@ -33,3 +33,6 @@ benchmark_report.md
 .idea/
 .DS_Store
 Thumbs.db
+
+demo_reports/
+cross_validation/results/

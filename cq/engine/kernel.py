@@ -7,14 +7,13 @@
 2. 交易日志采用按需倍增动态缓冲，避免大内存无条件预分配与日志截断。
 """
 
-from dataclasses import dataclass, field, fields as dataclass_fields, replace
-from typing import Any, Dict, Literal, Mapping, Optional, Tuple
+from typing import Optional, Tuple
 from numba import njit
 import numpy as np
-import polars as pl
 
+from cq.engine.config import BacktestConfig
 from cq.engine.panel import Panel
-from cq.engine.time_utils import resolve_annualization_factor, validate_tz
+from cq.engine.result import BacktestResult
 
 # 挂单类型常量（供 strategy.py 与 kernel.py 共享，零字符串比较开销）
 ORDER_DELTA: int = 0
@@ -26,139 +25,18 @@ ORDER_TARGET_PCT: int = 3
 _EMPTY_2D = np.empty((0, 0), dtype=np.float64)
 
 
-@dataclass(frozen=True)
-class BacktestConfig:
-    """
-    回测配置单一事实来源（SSOT，支持直接传参或从 YAML/dict 反序列化）。
-
-    所有交易成本、撮合时机、T+1 时区与持仓记录参数均在此集中定义与校验。
-    """
-
-    initial_cash: float = 1_000_000.0
-    matching_mode: Literal["open", "close"] = "open"
-    commission_rate: float = 0.0003
-    min_commission: float = 5.0
-    stamp_duty_rate: float = 0.0005
-    slippage: float = 0.0002
-    lot_size: int = 100
-    max_volume_ratio: float = 0.1
-    enable_t1: bool = True
-    freq: str = "1d"
-    tz: str = "UTC"
-    record_positions: bool = True
-
-    def __post_init__(self) -> None:
-        if (
-            isinstance(self.initial_cash, bool)
-            or not np.isfinite(self.initial_cash)
-            or self.initial_cash <= 0.0
-        ):
-            raise ValueError(f"initial_cash 必须为有限正数，实际为 {self.initial_cash!r}。")
-        if self.matching_mode not in ("open", "close"):
-            raise ValueError(
-                f"matching_mode 必须为 'open' 或 'close'，实际为 '{self.matching_mode}'。"
-            )
-        if (
-            isinstance(self.commission_rate, bool)
-            or not np.isfinite(self.commission_rate)
-            or self.commission_rate < 0.0
-        ):
-            raise ValueError(
-                f"commission_rate 必须为非负有限数，实际为 {self.commission_rate!r}。"
-            )
-        if (
-            isinstance(self.min_commission, bool)
-            or not np.isfinite(self.min_commission)
-            or self.min_commission < 0.0
-        ):
-            raise ValueError(
-                f"min_commission 必须为非负有限数，实际为 {self.min_commission!r}。"
-            )
-        if (
-            isinstance(self.stamp_duty_rate, bool)
-            or not np.isfinite(self.stamp_duty_rate)
-            or self.stamp_duty_rate < 0.0
-        ):
-            raise ValueError(
-                f"stamp_duty_rate 必须为非负有限数，实际为 {self.stamp_duty_rate!r}。"
-            )
-        if (
-            isinstance(self.slippage, bool)
-            or not np.isfinite(self.slippage)
-            or self.slippage < 0.0
-            or self.slippage >= 1.0
-        ):
-            raise ValueError(f"slippage 必须满足 0 <= slippage < 1，实际为 {self.slippage!r}。")
-        if (
-            isinstance(self.lot_size, bool)
-            or not isinstance(self.lot_size, (int, np.integer))
-            or int(self.lot_size) < 1
-        ):
-            raise ValueError(f"lot_size 必须为 >= 1 的整数，实际为 {self.lot_size!r}。")
-        if (
-            isinstance(self.max_volume_ratio, bool)
-            or not np.isfinite(self.max_volume_ratio)
-            or self.max_volume_ratio < 0.0
-        ):
-            raise ValueError(
-                f"max_volume_ratio 必须为非负有限数，实际为 {self.max_volume_ratio!r}。"
-            )
-        if not isinstance(self.enable_t1, bool):
-            raise TypeError(f"enable_t1 必须为 bool，实际为 {type(self.enable_t1).__name__}。")
-        resolve_annualization_factor(self.freq)
-        validate_tz(self.tz)
-        if not isinstance(self.record_positions, bool):
-            raise TypeError(
-                f"record_positions 必须为 bool，实际为 {type(self.record_positions).__name__}。"
-            )
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "BacktestConfig":
-        """从字典（如 YAML/JSON 配置）强校验构建 BacktestConfig，未知键立即抛错"""
-        if not isinstance(data, Mapping):
-            raise TypeError(f"config 字典必须为 Mapping，实际为 {type(data).__name__}。")
-        valid_keys = {f.name for f in dataclass_fields(cls)}
-        unknown = set(data.keys()) - valid_keys
-        if unknown:
-            raise ValueError(f"BacktestConfig 包含未知配置键: {sorted(unknown)}")
-        return cls(**dict(data))
-
-    def to_dict(self, **extra: Any) -> Dict[str, Any]:
-        """序列化为纯字典（供 BacktestResult.config 与报表记录）"""
-        d: Dict[str, Any] = {
-            "initial_cash": float(self.initial_cash),
-            "matching_mode": self.matching_mode,
-            "commission_rate": float(self.commission_rate),
-            "min_commission": float(self.min_commission),
-            "stamp_duty_rate": float(self.stamp_duty_rate),
-            "slippage": float(self.slippage),
-            "lot_size": int(self.lot_size),
-            "max_volume_ratio": float(self.max_volume_ratio),
-            "enable_t1": self.enable_t1,
-            "freq": self.freq,
-            "tz": self.tz,
-            "record_positions": self.record_positions,
-        }
-        d.update(extra)
-        return d
-
-
 def resolve_backtest_config(
     panel: Panel,
     config: Optional[BacktestConfig],
-    overrides: Dict[str, Any],
 ) -> BacktestConfig:
-    """统一校验 Panel 并合并 BacktestConfig 与扁平关键字覆盖项"""
+    """统一校验 Panel 与 BacktestConfig 单入口参数"""
     if not isinstance(panel, Panel):
         raise TypeError(f"panel 必须为 Panel 实例，实际为 {type(panel).__name__}。")
-    clean_overrides = {k: v for k, v in overrides.items() if v is not None}
     if config is None:
-        return BacktestConfig(**clean_overrides)
+        return BacktestConfig()
     if not isinstance(config, BacktestConfig):
         raise TypeError(f"config 必须为 BacktestConfig 实例，实际为 {type(config).__name__}。")
-    if not clean_overrides:
-        return config
-    return replace(config, **clean_overrides)
+    return config
 
 
 @njit(nogil=True, cache=True, inline="always")
@@ -479,6 +357,121 @@ def execute_trade_jit(
 
 
 @njit(nogil=True, cache=True)
+def compute_bar_breadth_jit(
+    positions: np.ndarray,
+    avg_costs: np.ndarray,
+    ffill_close_row: np.ndarray,
+    equity: float,
+) -> Tuple[int, float]:
+    """
+    O(N) 零分配计算当 Bar 持仓只数（holding_count）与前 5 大重仓市值合计占比（top5_weight）。
+    """
+    count = 0
+    t0 = 0.0
+    t1 = 0.0
+    t2 = 0.0
+    t3 = 0.0
+    t4 = 0.0
+    for i in range(positions.size):
+        pos = positions[i]
+        if pos > 0.0:
+            count += 1
+            p = ffill_close_row[i]
+            if not np.isfinite(p) or p <= 0.0:
+                p = avg_costs[i]
+            mv = pos * p
+            if mv > t4:
+                if mv > t0:
+                    t4, t3, t2, t1, t0 = t3, t2, t1, t0, mv
+                elif mv > t1:
+                    t4, t3, t2, t1 = t3, t2, t1, mv
+                elif mv > t2:
+                    t4, t3, t2 = t3, t2, mv
+                elif mv > t3:
+                    t4, t3 = t3, mv
+                else:
+                    t4 = mv
+    if equity <= 0.0 or count == 0:
+        return count, 0.0
+    top5 = (t0 + t1 + t2 + t3 + t4) / equity
+    if top5 > 1.0:
+        top5 = 1.0
+    return count, top5
+
+
+@njit(nogil=True, cache=True)
+def _record_order_diag_jit(
+    exec_counts: np.ndarray,
+    side: int,
+    req_shares: float,
+    filled_shares: float,
+    exec_price: float,
+    can_buy_flag: bool,
+    can_sell_flag: bool,
+    bar_volume: float,
+    pre_cash: float,
+    avail_pos: float,
+    commission_rate: float,
+    min_commission: float,
+    slippage: float,
+    lot_size: int,
+    max_volume_ratio: float,
+) -> None:
+    """
+    对未完全成交的订单做单点轻量归因（0=untradable, 1=lot_size, 2=cash, 3=volume）。
+    仅统计实际发生拦截或截断的订单，避免热路径额外分支。
+    """
+    if req_shares <= 0.0 or filled_shares >= req_shares - 1e-6:
+        return
+    if not np.isfinite(exec_price) or exec_price <= 0.0:
+        exec_counts[0] += 1
+        return
+    if side == -1:
+        if not can_sell_flag:
+            exec_counts[0] += 1
+            return
+        if avail_pos <= 0.0:
+            return
+        eff_req = req_shares if req_shares < avail_pos else avail_pos
+        if filled_shares >= eff_req - 1e-6:
+            return
+        if max_volume_ratio > 0.0 and np.isfinite(bar_volume):
+            if bar_volume <= 0.0 or eff_req > bar_volume * max_volume_ratio + 1e-6:
+                exec_counts[3] += 1
+                return
+        if lot_size > 1 and filled_shares == 0.0:
+            exec_counts[1] += 1
+        return
+
+    # 买单归因
+    if not can_buy_flag:
+        exec_counts[0] += 1
+        return
+    if max_volume_ratio > 0.0 and np.isfinite(bar_volume):
+        if bar_volume <= 0.0 or req_shares > bar_volume * max_volume_ratio + 1e-6:
+            exec_counts[3] += 1
+            return
+    fill_price = exec_price * (1.0 + slippage)
+    if fill_price <= 0.0:
+        exec_counts[0] += 1
+        return
+    if pre_cash <= 0.0 or (min_commission > 0.0 and pre_cash <= min_commission):
+        exec_counts[2] += 1
+        return
+    max_by_rate = pre_cash / (fill_price * (1.0 + commission_rate))
+    if min_commission > 0.0:
+        max_by_min = (pre_cash - min_commission) / fill_price
+        max_aff = max_by_rate if max_by_rate < max_by_min else max_by_min
+    else:
+        max_aff = max_by_rate
+    if max_aff < req_shares - 1e-6:
+        exec_counts[2] += 1
+        return
+    if lot_size > 1 and filled_shares == 0.0:
+        exec_counts[1] += 1
+
+
+@njit(nogil=True, cache=True)
 def execute_bar_orders_jit(
     cash: float,
     positions: np.ndarray,
@@ -509,20 +502,22 @@ def execute_bar_orders_jit(
     np.ndarray,
     np.ndarray,
     np.ndarray,
+    np.ndarray,
 ]:
     """
     批量执行单 Bar 挂单队列（供 strategy.py 调用，单次跨界进入 Numba）：
     严格遵守两趟先卖后买顺序，并以与 backtest_weights 完全一致的执行期权益口径解析目标权重单。
 
     Returns:
-        (new_cash, bar_fees, bar_turnover, filled_syms, filled_sides, filled_shares, filled_prices, filled_fees)
+        (new_cash, bar_fees, bar_turnover, filled_syms, filled_sides, filled_shares, filled_prices, filled_fees, exec_counts)
     """
+    exec_counts = np.zeros(4, dtype=np.int64)
     n_orders = order_types.size
     if n_orders == 0:
         empty_i32 = np.empty(0, dtype=np.int32)
         empty_i8 = np.empty(0, dtype=np.int8)
         empty_f64 = np.empty(0, dtype=np.float64)
-        return cash, 0.0, 0.0, empty_i32, empty_i8, empty_f64, empty_f64, empty_f64
+        return cash, 0.0, 0.0, empty_i32, empty_i8, empty_f64, empty_f64, empty_f64, exec_counts
 
     exec_equity = compute_exec_equity_jit(cash, positions, avg_costs, exec_prices, fallback_prices)
 
@@ -543,6 +538,8 @@ def execute_bar_orders_jit(
                 p = exec_prices[s_idx]
                 if np.isfinite(p) and p > 0.0:
                     deltas[k] = (val / p) - positions[s_idx]
+                else:
+                    exec_counts[0] += 1
         elif otype == ORDER_TARGET_PCT:
             if val == 0.0:
                 deltas[k] = -positions[s_idx]
@@ -550,6 +547,8 @@ def execute_bar_orders_jit(
                 p = exec_prices[s_idx]
                 if np.isfinite(p) and p > 0.0 and exec_equity > 0.0:
                     deltas[k] = ((val * exec_equity) / p) - positions[s_idx]
+                elif not (np.isfinite(p) and p > 0.0):
+                    exec_counts[0] += 1
 
     out_syms = np.empty(n_orders, dtype=np.int32)
     out_sides = np.empty(n_orders, dtype=np.int8)
@@ -566,6 +565,8 @@ def execute_bar_orders_jit(
         if d < 0.0:
             s_idx = order_syms[k]
             b_vol = vol_row[s_idx] if has_volume else np.nan
+            pre_cash = cash
+            avail_pos = available_positions[s_idx] if enable_t1 else positions[s_idx]
             filled, fprice, fee, cash = execute_trade_jit(
                 cash,
                 positions,
@@ -586,6 +587,23 @@ def execute_bar_orders_jit(
                 max_volume_ratio,
                 enable_t1,
             )
+            _record_order_diag_jit(
+                exec_counts,
+                -1,
+                -d,
+                filled,
+                exec_prices[s_idx],
+                can_buy_row[s_idx],
+                can_sell_row[s_idx],
+                b_vol,
+                pre_cash,
+                avail_pos,
+                commission_rate,
+                min_commission,
+                slippage,
+                lot_size,
+                max_volume_ratio,
+            )
             if filled > 0.0:
                 out_syms[count] = s_idx
                 out_sides[count] = -1
@@ -602,6 +620,7 @@ def execute_bar_orders_jit(
         if d > 0.0:
             s_idx = order_syms[k]
             b_vol = vol_row[s_idx] if has_volume else np.nan
+            pre_cash = cash
             filled, fprice, fee, cash = execute_trade_jit(
                 cash,
                 positions,
@@ -621,6 +640,23 @@ def execute_bar_orders_jit(
                 lot_size,
                 max_volume_ratio,
                 enable_t1,
+            )
+            _record_order_diag_jit(
+                exec_counts,
+                1,
+                d,
+                filled,
+                exec_prices[s_idx],
+                can_buy_row[s_idx],
+                can_sell_row[s_idx],
+                b_vol,
+                pre_cash,
+                0.0,
+                commission_rate,
+                min_commission,
+                slippage,
+                lot_size,
+                max_volume_ratio,
             )
             if filled > 0.0:
                 out_syms[count] = s_idx
@@ -643,6 +679,7 @@ def execute_bar_orders_jit(
         out_shares[:count],
         out_prices[:count],
         out_fees[:count],
+        exec_counts,
     )
 
 
@@ -681,6 +718,9 @@ def run_weights_jit(
     np.ndarray,
     np.ndarray,
     np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
 ]:
     """
     全市场目标权重矩阵单趟 Numba 回测内核。
@@ -699,6 +739,9 @@ def run_weights_jit(
     equity_curve = np.empty(n_steps, dtype=np.float64)
     cash_curve = np.empty(n_steps, dtype=np.float64)
     turnover = np.zeros(n_steps, dtype=np.float64)
+    holding_counts = np.zeros(n_steps, dtype=np.int32)
+    top5_weight = np.zeros(n_steps, dtype=np.float64)
+    exec_counts = np.zeros(4, dtype=np.int64)
     if record_positions:
         pos_history = np.empty((n_steps, n_symbols), dtype=np.float64)
     else:
@@ -785,6 +828,8 @@ def run_weights_jit(
                             deltas[i] = ((w * exec_equity) / p) - positions[i]
                         else:
                             deltas[i] = 0.0
+                            if not (np.isfinite(p) and p > 0.0):
+                                exec_counts[0] += 1
 
                 traded_notional = 0.0
 
@@ -793,6 +838,8 @@ def run_weights_jit(
                     d = deltas[i]
                     if d < 0.0:
                         b_vol = volume[t, i] if has_volume else np.nan
+                        pre_cash = cash
+                        avail_pos = available_positions[i] if enable_t1 else positions[i]
                         filled, fprice, fee, cash = execute_trade_jit(
                             cash,
                             positions,
@@ -812,6 +859,23 @@ def run_weights_jit(
                             lot_size,
                             max_volume_ratio,
                             enable_t1,
+                        )
+                        _record_order_diag_jit(
+                            exec_counts,
+                            -1,
+                            -d,
+                            filled,
+                            exec_prices[i],
+                            can_buy[t, i],
+                            can_sell[t, i],
+                            b_vol,
+                            pre_cash,
+                            avail_pos,
+                            commission_rate,
+                            min_commission,
+                            slippage,
+                            lot_size,
+                            max_volume_ratio,
                         )
                         if filled > 0.0:
                             if trade_count == t_steps.size:
@@ -835,6 +899,7 @@ def run_weights_jit(
                     d = deltas[i]
                     if d > 0.0:
                         b_vol = volume[t, i] if has_volume else np.nan
+                        pre_cash = cash
                         filled, fprice, fee, cash = execute_trade_jit(
                             cash,
                             positions,
@@ -854,6 +919,23 @@ def run_weights_jit(
                             lot_size,
                             max_volume_ratio,
                             enable_t1,
+                        )
+                        _record_order_diag_jit(
+                            exec_counts,
+                            1,
+                            d,
+                            filled,
+                            exec_prices[i],
+                            can_buy[t, i],
+                            can_sell[t, i],
+                            b_vol,
+                            pre_cash,
+                            0.0,
+                            commission_rate,
+                            min_commission,
+                            slippage,
+                            lot_size,
+                            max_volume_ratio,
                         )
                         if filled > 0.0:
                             if trade_count == t_steps.size:
@@ -875,9 +957,13 @@ def run_weights_jit(
                 if exec_equity > 0.0 and traded_notional > 0.0:
                     turnover[t] = 0.5 * traded_notional / exec_equity
 
-        # 收盘盯市净值记录
-        equity_curve[t] = mark_to_market_jit(cash, positions, avg_costs, ffill_close[t])
+        # 收盘盯市净值与持仓广度/集中度记录
+        eq_now = mark_to_market_jit(cash, positions, avg_costs, ffill_close[t])
+        equity_curve[t] = eq_now
         cash_curve[t] = cash
+        h_cnt, t5_w = compute_bar_breadth_jit(positions, avg_costs, ffill_close[t], eq_now)
+        holding_counts[t] = h_cnt
+        top5_weight[t] = t5_w
         if record_positions:
             for i in range(n_symbols):
                 pos_history[t, i] = positions[i]
@@ -894,81 +980,7 @@ def run_weights_jit(
         t_shares[:trade_count],
         t_prices[:trade_count],
         t_fees[:trade_count],
+        holding_counts,
+        top5_weight,
+        exec_counts,
     )
-
-
-@dataclass
-class BacktestResult:
-    """
-    回测结果容器（供 `backtest_weights` 与 `backtest_strategy` 统一返回）
-
-    底层交易明细以紧凑 NumPy 数组存储，供绩效与 FIFO 统计零拷贝读取；
-    首次访问 `.trades` 时按需构建并缓存 Polars DataFrame。
-    """
-
-    dates: np.ndarray
-    symbols: Tuple[str, ...]
-    equity_curve: np.ndarray
-    cash_curve: np.ndarray
-    turnover: np.ndarray
-    total_fees: float
-    initial_cash: float
-    matching_mode: Literal["open", "close"]
-    positions_history: Optional[np.ndarray] = None
-    benchmark: Optional[np.ndarray] = None
-    config: Dict[str, Any] = field(default_factory=dict)
-
-    # 紧凑成交明细数组（供 FIFO 统计零拷贝读取）
-    _trade_steps: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64), repr=False)
-    _trade_sym_idx: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int32), repr=False)
-    _trade_side: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int8), repr=False)
-    _trade_shares: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64), repr=False)
-    _trade_price: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64), repr=False)
-    _trade_fee: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float64), repr=False)
-    _trade_adj_factor: np.ndarray = field(
-        default_factory=lambda: np.empty(0, dtype=np.float64), repr=False
-    )
-    _trades_df: Optional[pl.DataFrame] = field(default=None, init=False, repr=False)
-
-    @property
-    def n_trades(self) -> int:
-        return int(self._trade_steps.size)
-
-    @property
-    def total_return(self) -> float:
-        if self.equity_curve.size == 0 or self.initial_cash <= 0.0:
-            return 0.0
-        return float(self.equity_curve[-1] / self.initial_cash - 1.0)
-
-    @property
-    def trades(self) -> pl.DataFrame:
-        """按需构建并缓存 Polars 成交明细表"""
-        if self._trades_df is None:
-            if self._trade_steps.size == 0:
-                self._trades_df = pl.DataFrame(
-                    schema={
-                        "step": pl.Int64,
-                        "timestamp": pl.Int64,
-                        "symbol": pl.String,
-                        "side": pl.Int8,
-                        "shares": pl.Float64,
-                        "price": pl.Float64,
-                        "fee": pl.Float64,
-                        "value": pl.Float64,
-                    }
-                )
-            else:
-                sym_arr = np.array(self.symbols, dtype=object)
-                self._trades_df = pl.DataFrame(
-                    {
-                        "step": self._trade_steps,
-                        "timestamp": self.dates[self._trade_steps],
-                        "symbol": sym_arr[self._trade_sym_idx].tolist(),
-                        "side": self._trade_side,
-                        "shares": self._trade_shares,
-                        "price": self._trade_price,
-                        "fee": self._trade_fee,
-                        "value": self._trade_shares * self._trade_price,
-                    }
-                )
-        return self._trades_df

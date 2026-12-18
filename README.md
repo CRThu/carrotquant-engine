@@ -8,13 +8,12 @@
 - **双轨防未来函数护城河**：
   - 向量化信号/权重函数：`check_lookahead(fn, panel)` 自动抽样截断前缀校验，拦截隐蔽未来函数；
   - 循环状态机/策略回调：`SignalContext` 与 `BarContext` 共享 `[:step+1]` 零拷贝只读物理切片，默认 `matching_mode="open"`（`t` 步信号 `t+1` 开盘成交）。
-- **信号生成与统计评估 (`analyze_signal`)**：支持连续因子（IC/RankIC/ICIR、分层收益与单调性、多空净值与夏普、换手/覆盖率）与离散事件（触发统计、多期远期收益/胜率/盈亏比、持仓窗口 MAE/MFE）。
-- **共享 Numba 撮合内核的双路线回测**：
-  - `backtest_weights(weights, panel)`：全市场目标权重矩阵单趟 Numba 回测（`0.0=清仓`、`NaN=Hold`、`normalize=False` 超仓保护，配套 `top_k_weights` 与 `signals_to_weights`）；
-  - `backtest_strategy(on_bar, panel)`：事件循环策略回测，与权重回测共享同一 `execute_trade_jit` 内核（费率、最低佣金、印花税、滑点、整手与零股清仓、非对称涨跌停掩码、量比上限、自然日 T+1 解冻），两条路线口径 100% 一致。
-- **双受众报表输出**：
-  - Agent 友好：`to_dict()`（严格 JSON 安全）与 `to_markdown()` / `backtest_to_markdown()` / `signal_to_markdown()`（紧凑表格 + 自动诊断告警）；
-  - 人类复核：`backtest_to_html()` / `signal_to_html()` 生成纯内联 SVG 曲线图与月度收益热力图的单文件离线 HTML，零外部 CDN/JS 依赖。
+- **三条独立研究路线与统一单入口 (`cqe.factor` / `cqe.trigger` / `cqe.backtest`)**：
+  - `cqe.factor.run(score, panel)`：连续横截面因子评估（`FactorRun` / `FactorResult`：IC/RankIC/ICIR、分层收益与单调性、Top 超额、多空净值与夏普、换手/覆盖率）；
+  - `cqe.trigger.run(sig, panel)`：离散事件触发评估（`TriggerRun` / `TriggerResult`：触发统计、全样本/月度双口径远期收益、胜率/盈亏比、持仓窗口 MAE/MFE）；
+  - `cqe.backtest.weights(weights, panel)` / `cqe.backtest.strategy(on_bar, panel)`：双实现共享同一 Numba `execute_trade_jit` 撮合内核（费率、最低佣金、印花税、滑点、整手与零股清仓、非对称涨跌停掩码、量比上限、自然日 T+1 解冻），返回 `BacktestRun`（含 `.result`、惰性 `.metrics` 与 `.analyze(...)`）。
+- **统一配置复用 (`EngineConfig`)**：`BacktestConfig`、`MetricsConfig`、`ReportConfig` 与顶层 `EngineConfig` 集中管理，原生支持 JSON/YAML 读写复现。
+- **三层输出与多受众报表**：所有运行句柄统一提供 `.to_markdown()`、`.to_json()`、`.to_html()`（单文件离线多 Tab 交互式 HTML + 纯内联 SVG + 月度收益热力图 + Light/Dark 双主题，零 CDN 依赖）与 `.export(...)` 一键归档（摘要三件套 + CSV/JSON/Parquet 明细）。
 
 ## 快速上手
 
@@ -34,16 +33,15 @@ def mom5(p: cqe.Panel) -> np.ndarray:
 
 score = cqe.check_lookahead(mom5, panel)
 
-# 3. 信号统计评估
-sig_res = cqe.analyze_signal(score, panel, horizons=(1, 5, 10))
-print(sig_res.to_markdown())
+# 3. 连续因子研究（离散触发事件使用 cqe.trigger.run）
+fac = cqe.factor.run(score, panel, horizons=(1, 5, 10))
+print(fac.to_markdown(title="5D Momentum"))
 
 # 4. 目标权重回测与报表生成
-weights = cqe.top_k_weights(score, k=10, rebalance_every=5)
-bt_res = cqe.backtest_weights(weights, panel, initial_cash=1_000_000.0)
-metrics = cqe.analyze_backtest(bt_res)
-print(cqe.backtest_to_markdown(bt_res, metrics))
-cqe.backtest_to_html(bt_res, metrics, path="report.html")
+weights = cqe.backtest.top_k_weights(score, k=10, rebalance_every=5)
+bt = cqe.backtest.weights(weights, panel, config=cqe.BacktestConfig(initial_cash=1_000_000.0))
+print(bt.to_markdown(title="Momentum Top-10"))
+bt.to_html(path="report.html")
 ```
 
 ## 性能基准

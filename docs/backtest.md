@@ -1,9 +1,9 @@
-# 双路线回测引擎与共享撮合内核 (`backtest_weights` / `backtest_strategy`)
+# 双路线回测引擎与共享撮合内核 (`cqe.backtest`)
 
-`cq.engine` 提供两条并列的一等公民回测路线，底层共享同一套 Numba 单笔撮合内核 (`execute_trade_jit`)、同一套执行期权益估值口径与先卖后买规则，确保两条路线在相同策略下结果 **100% 一致**：
+`cq.engine` 在 `cqe.backtest` 命名空间下提供两种并列的一等公民回测实现，底层共享同一套 Numba 单笔撮合内核 (`execute_trade_jit`)、同一套执行期权益估值口径与先卖后买规则，返回统一的 `BacktestRun` 句柄，确保两种实现在相同策略下结果 **100% 一致**：
 
-- **路线 A（向量化权重回测，`cq.engine.weights`）**：`backtest_weights(weights, panel, ...)`，适合横截面选股、多因子 Top-K 轮动、定期调仓组合（配套 `top_k_weights` 与 `signals_to_weights`）。
-- **路线 B（事件循环策略回测，`cq.engine.strategy`）**：`backtest_strategy(on_bar, panel, ...)`，通过 `BarContext`（与 `SignalContext` 共享 `cq.engine.context._BaseStepContext` 只读隔离基类）提供物理 `[:step+1]` 只读隔离，适合移动止损、持仓冷却期、分批加减仓、事件触发等路径依赖策略。
+- **实现 A（向量化目标权重）**：`cqe.backtest.weights(weights, panel, config=...)`，适合横截面选股、多因子 Top-K 轮动、定期调仓组合（配套 `cqe.backtest.top_k_weights` 与 `cqe.backtest.signals_to_weights`）。
+- **实现 B（事件循环策略）**：`cqe.backtest.strategy(on_bar, panel, config=...)`，通过 `BarContext`（与 `SignalContext` 共享 `cq.engine.context._BaseStepContext` 只读隔离基类）提供物理 `[:step+1]` 只读隔离，适合移动止损、持仓冷却期、分批加减仓、事件触发等路径依赖策略。
 
 ---
 
@@ -20,14 +20,14 @@
 | 费率与滑点 | 万三 / 5 元 / 万五 / 万二 | `commission_rate=0.0003`、`min_commission=5.0`、`stamp_duty_rate=0.0005`（仅卖出）、`slippage=0.0002`（买加卖减）。极小额零股卖出若费用超过账户现金与卖出所得之和，实收费用封顶为 `cash + notional` 以保证现货现金非负。 |
 | 整手与零股清仓 | `lot_size=100` | 买入与部分卖出向下取整至 `lot_size` 整数倍；清仓全部可用持仓（含不足一手零股）允许整笔卖清。 |
 | `enable_t1` / `tz` | `True` / `"UTC"` | 按 `tz` 时区自然日切换解冻 `available_positions[:] = positions[:]`，日内分钟线当日买入严格受 T+1 限制，次日可卖。 |
-| `freq` / `BacktestConfig` | `"1d"` | 全部配置统一收口于 `BacktestConfig`（支持 `from_dict`/`to_dict` 与扁平关键字覆盖），通过显式 `freq` 指定数据周期（零步长猜测）。 |
+| `freq` / `BacktestConfig` | `"1d"` | 全部回测参数统一收口于 `BacktestConfig` 单入口（支持 `from_dict`/`from_json`/`from_yaml`/`from_file`），通过显式 `freq` 指定数据周期（零步长猜测）。 |
 | `can_buy` / `can_sell` | `Panel` 掩码 | 买入校验 `can_buy[t, i]`，卖出校验 `can_sell[t, i]`，支持一字涨跌停非对称成交限制。 |
 | `max_volume_ratio` | `0.1` | 单 Bar 最大成交股数不超过 `volume[t, i] * max_volume_ratio`（`volume == 0` 时不可成交）；若 `Panel.volume` 为 `None` 或设为 `0` 则不限制。 |
 | 单边换手率 `turnover` | `0.5 * 成交额 / 执行期权益` | 100% 全仓换股记为 `1.0`。 |
 
 ---
 
-## 2. 路线 A：`backtest_weights`（向量化目标权重回测）
+## 2. 实现 A：`cqe.backtest.weights`（向量化目标权重回测）
 
 ### 2.1 `NaN` vs `0.0` 语义契约与超仓保护
 
@@ -43,27 +43,23 @@ import cq.engine as cqe
 
 # 1. 因子得分 -> 每 5 日调仓的 Top-10 等权目标权重（非调仓日自动填 NaN）
 score = panel.adj_close / panel.adj_close[0]  # 示例得分（实盘请用无未来因子 + check_lookahead）
-weights = cqe.top_k_weights(score, k=10, rebalance_every=5, ascending=False)
+weights = cqe.backtest.top_k_weights(score, k=10, rebalance_every=5, ascending=False)
 
 # 2. 离散/布尔信号 -> 等权目标权重（整行全 NaN 保持 Hold）
-# weights = cqe.signals_to_weights(signals, max_positions=20)
+# weights = cqe.backtest.signals_to_weights(signals, max_positions=20)
 
-# 3. 执行回测
-res = cqe.backtest_weights(
-    weights,
-    panel,
-    initial_cash=1_000_000.0,
-    matching_mode="open",
-    normalize=False,
-    record_positions=True,
-)
-print(res.total_return, res.n_trades, res.total_fees)
-print(res.trades.head())
+# 3. 执行回测（缺省使用 BacktestConfig() 默认值），返回 BacktestRun 句柄
+cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open", record_positions=True)
+bt = cqe.backtest.weights(weights, panel, config=cfg, normalize=False)
+print(bt.result.total_return, bt.result.n_trades, bt.result.total_fees)
+print(bt.result.trades.head())
+print(bt.to_markdown(title="Top-10"))
+bt.export("artifacts/bt", data_format="parquet")
 ```
 
 ---
 
-## 3. 路线 B：`backtest_strategy` 与 `BarContext`
+## 3. 实现 B：`cqe.backtest.strategy` 与 `BarContext`
 
 ### 3.1 `BarContext` 核心属性与方法
 
@@ -107,12 +103,22 @@ def on_bar(ctx: cqe.BarContext) -> None:
             if close_now[i] < peak * 0.92 or ma5[i] < ma20[i]:
                 ctx.order_target_percent(i, 0.0)
 
-res = cqe.backtest_strategy(on_bar, panel, initial_cash=1_000_000.0, matching_mode="open")
+cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open")
+bt = cqe.backtest.strategy(on_bar, panel, config=cfg)
+print(bt.to_markdown(title="MA Trailing Stop"))
 ```
 
 ---
 
-## 4. `BacktestResult` 字段说明
+## 4. `BacktestRun` 与 `BacktestResult` 字段说明
+
+`cqe.backtest.weights` / `cqe.backtest.strategy` 返回 `BacktestRun` 句柄：
+- `bt.result`：底层 `BacktestResult`（下表字段）
+- `bt.metrics`：按默认 `MetricsConfig()` 惰性计算并缓存的 `PerformanceMetrics`
+- `bt.analyze(config=..., benchmark=...)`：使用自定义 `MetricsConfig` 或外部基准重算并缓存绩效
+- `bt.to_markdown(...)` / `bt.to_json(...)` / `bt.to_html(...)` / `bt.export(...)`：自动带入 `result + metrics` 渲染与归档
+
+### `BacktestResult` 字段
 
 | 属性 | 类型 | 说明 |
 | :--- | :--- | :--- |
@@ -128,5 +134,7 @@ res = cqe.backtest_strategy(on_bar, panel, initial_cash=1_000_000.0, matching_mo
 | `positions_history` | `Optional[np.ndarray[(T, N)]]` | 逐日持仓股数（`record_positions=False` 时为 `None`） |
 | `benchmark` | `Optional[np.ndarray[(T,)]]` | 基准价格序列（透传自 `Panel.benchmark`） |
 | `n_trades` | `int` | 成交笔数 |
-| `trades` | `pl.DataFrame` | 懒构建成交明细表（`step, timestamp, symbol, side, shares, price, fee, value`） |
-| `config` | `dict` | 本次回测完整参数快照 |
+| `trades` | `pl.DataFrame` | 懒构建成交明细表（`step, timestamp, datetime, symbol, side, shares, price, fee, value`） |
+| `equity_frame` | `pl.DataFrame` | 懒构建逐 Bar 净值明细表（`step, timestamp, datetime, equity, cash, exposure, turnover, holding_count, top5_weight, benchmark`） |
+| `positions` | `pl.DataFrame` | 懒构建逐 Bar 非零持仓明细表（`step, timestamp, datetime, symbol, shares, close, market_value, weight`；`record_positions=False` 时为空表） |
+| `config` | `dict` | 本次回测完整参数快照（可直接经 `BacktestConfig.from_dict(res.config)` 复现） |

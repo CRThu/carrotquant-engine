@@ -4,11 +4,11 @@
 纯内存构造、零外部磁盘依赖，串通完整研究闭环：
 Panel.from_matrix (raw/adj/benchmark/extra/events/fields)
   -> infer_limit_masks (分板块 + 历史 ST 动态幅度表 + +inf 无限制)
-  -> 向量化信号 (check_lookahead + analyze_signal[continuous])
-  -> 状态机信号 (generate_signal + analyze_signal[discrete])
-  -> 双路线回测对拍 (backtest_weights vs backtest_strategy + order_target_weights)
-  -> 绩效归因 (analyze_backtest + JSON 安全)
-  -> 双受众报表 (backtest_to_markdown / backtest_to_html / signal_to_html 离线落盘)
+  -> 向量化因子 (check_lookahead + cqe.factor.run)
+  -> 状态机触发 (generate_signal + cqe.trigger.run)
+  -> 双路线回测对拍 (cqe.backtest.weights vs cqe.backtest.strategy + order_target_weights)
+  -> 绩效归因 (bt.metrics / bt.analyze + JSON 安全)
+  -> 双受众报表 (to_markdown / export 离线落盘)
 """
 
 from dataclasses import dataclass
@@ -135,16 +135,17 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
     score_loop = cqe.generate_signal(momentum_5d_loop, panel, default_value=np.nan)
     np.testing.assert_allclose(score_loop, score_vec, rtol=0.0, atol=1e-12, equal_nan=True)
 
-    sig_cont_vec = cqe.analyze_signal(
-        score_vec, panel, mode="continuous", horizons=(1, 5, 10), quantiles=3, entry=matching_mode
+    fac_vec_run = cqe.factor.run(
+        score_vec, panel, horizons=(1, 5, 10), quantiles=3, entry=matching_mode
     )
-    sig_cont_loop = cqe.analyze_signal(
-        score_loop, panel, mode="continuous", horizons=(1, 5, 10), quantiles=3, entry=matching_mode
+    fac_loop_run = cqe.factor.run(
+        score_loop, panel, horizons=(1, 5, 10), quantiles=3, entry=matching_mode
     )
-    assert sig_cont_vec.mode == "continuous"
-    assert sig_cont_vec.to_dict() == sig_cont_loop.to_dict()
-    assert json.loads(json.dumps(sig_cont_vec.to_dict()))["mode"] == "continuous"
-    assert "## Signal Analysis (continuous)" in sig_cont_vec.to_markdown()
+    fac_vec = fac_vec_run.result
+    assert isinstance(fac_vec_run, cqe.FactorRun) and isinstance(fac_vec, cqe.FactorResult)
+    assert fac_vec.to_dict() == fac_loop_run.result.to_dict()
+    assert json.loads(json.dumps(fac_vec.to_dict()))["quantiles"] == 3
+    assert "## Factor Analysis Report" in fac_vec_run.to_markdown()
 
     # 2. 离散信号双路线对拍（向量化 vs generate_signal）+ 状态机冷却信号评估
     def breakout_vec_fn(p: cqe.Panel) -> np.ndarray:
@@ -168,16 +169,18 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
     disc_vec = cqe.check_lookahead(breakout_vec_fn, panel, sample_steps=4)
     disc_loop = cqe.generate_signal(breakout_loop_fn, panel, default_value=0.0)
     np.testing.assert_array_equal(disc_loop, disc_vec)
-    sig_disc_vec = cqe.analyze_signal(disc_vec, panel, mode="discrete", horizons=(1, 5), entry=matching_mode)
-    sig_disc_loop = cqe.analyze_signal(disc_loop, panel, mode="discrete", horizons=(1, 5), entry=matching_mode)
-    assert sig_disc_vec.mode == "discrete" and sig_disc_vec.total_triggers > 0
-    assert sig_disc_vec.to_dict() == sig_disc_loop.to_dict()
+    trig_vec_run = cqe.trigger.run(disc_vec, panel, horizons=(1, 5), entry=matching_mode)
+    trig_loop_run = cqe.trigger.run(disc_loop, panel, horizons=(1, 5), entry=matching_mode)
+    trig_vec = trig_vec_run.result
+    assert isinstance(trig_vec_run, cqe.TriggerRun) and isinstance(trig_vec, cqe.TriggerResult)
+    assert trig_vec.total_triggers > 0
+    assert trig_vec.to_dict() == trig_loop_run.result.to_dict()
 
-    # 3. 回测三写法全链路对拍：backtest_weights vs order_target_weights vs 逐股 order_target_percent
-    weights = cqe.top_k_weights(score_vec, k=3, rebalance_every=5)
+    # 3. 回测三写法全链路对拍：cqe.backtest.weights vs order_target_weights vs 逐股 order_target_percent
+    weights = cqe.backtest.top_k_weights(score_vec, k=3, rebalance_every=5)
     cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode=matching_mode, tz="Asia/Shanghai")
-    bt_w = cqe.backtest_weights(weights, panel, config=cfg)
-    bt_s_batch = cqe.backtest_strategy(
+    bt_w_run = cqe.backtest.weights(weights, panel, config=cfg)
+    bt_s_batch_run = cqe.backtest.strategy(
         lambda ctx: ctx.order_target_weights(weights[ctx.step]),
         panel,
         config=cfg,
@@ -191,9 +194,12 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
             if np.isfinite(row[i]):
                 ctx.order_target_percent(ctx.symbols[i], float(row[i]))
 
-    bt_s_single = cqe.backtest_strategy(_per_symbol_strat, panel, config=cfg)
+    bt_s_single_run = cqe.backtest.strategy(_per_symbol_strat, panel, config=cfg)
+    bt_w = bt_w_run.result
+    assert isinstance(bt_w_run, cqe.BacktestRun) and isinstance(bt_w, cqe.BacktestResult)
 
-    for bt_s in (bt_s_batch, bt_s_single):
+    for bt_s_run in (bt_s_batch_run, bt_s_single_run):
+        bt_s = bt_s_run.result
         np.testing.assert_allclose(bt_s.equity_curve, bt_w.equity_curve, rtol=0.0, atol=1e-9)
         np.testing.assert_allclose(bt_s.cash_curve, bt_w.cash_curve, rtol=0.0, atol=1e-9)
         np.testing.assert_allclose(bt_s.turnover, bt_w.turnover, rtol=0.0, atol=1e-12)
@@ -204,8 +210,8 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
         assert bt_s.trades.equals(bt_w.trades)
 
     # 4. 绩效归因双路线全指标一致（浮点数允许 1e-11 累加舍入误差）+ JSON 序列化 + 跨年分年分月校验
-    metrics_w = cqe.analyze_backtest(bt_w)
-    metrics_s = cqe.analyze_backtest(bt_s_batch)
+    metrics_w = bt_w_run.metrics
+    metrics_s = bt_s_batch_run.metrics
 
     def _assert_nested_equal(a, b):
         assert type(a) is type(b)
@@ -222,23 +228,72 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
         else:
             assert a == b
 
-    _assert_nested_equal(metrics_w.to_dict(), metrics_s.to_dict())
-    metrics_json = json.loads(json.dumps(metrics_w.to_dict()))
+    d_w = metrics_w.to_dict()
+    d_s = metrics_s.to_dict()
+    assert d_w["config"]["route"] == "weights"
+    assert d_s["config"]["route"] == "strategy"
+    d_w_cmp = {k: v for k, v in d_w.items() if k != "config"}
+    d_s_cmp = {k: v for k, v in d_s.items() if k != "config"}
+    _assert_nested_equal(d_w_cmp, d_s_cmp)
+
+    metrics_json = json.loads(json.dumps(d_w, allow_nan=False))
     assert metrics_json["benchmark"]["benchmark_return"] is not None
     assert len(metrics_w.yearly_returns) >= 2
     assert len(metrics_w.monthly_returns) >= 3
+    assert metrics_w.round_trips.height == metrics_w.n_closed_trades
+    assert metrics_w.total_realized_pnl + metrics_w.unrealized_pnl == pytest.approx(
+        metrics_w.final_equity - metrics_w.initial_cash, abs=1e-6
+    )
 
-    # 5. 双受众报表（Markdown + 零外部 CDN 离线单文件 HTML）
-    md = cqe.backtest_to_markdown(bt_w, metrics_w, title="E2E Pipeline")
+    # 5. 双受众报表 + JSON/CSV Bundle 归档 + EngineConfig YAML 复现一致净值
+    md = bt_w_run.to_markdown(title="E2E Pipeline")
     assert "## E2E Pipeline" in md and "基准归因" in md
 
-    bt_html_path = tmp_path / f"e2e_backtest_{matching_mode}.html"
-    sig_html_path = tmp_path / f"e2e_signal_{matching_mode}.html"
-    bt_html = cqe.backtest_to_html(bt_w, metrics_w, path=bt_html_path, title="E2E Pipeline")
-    sig_html = cqe.signal_to_html(sig_cont_vec, path=sig_html_path, title="E2E Momentum")
+    bt_bundle = bt_w_run.export(
+        tmp_path / f"bt_bundle_{matching_mode}", data_format="csv", title="E2E Pipeline"
+    )
+    assert set(bt_bundle.keys()) == {
+        "markdown",
+        "json",
+        "html",
+        "equity",
+        "trades",
+        "round_trips",
+        "positions",
+    }
+    for p in bt_bundle.values():
+        assert p.exists()
+    bt_html = bt_bundle["html"].read_text(encoding="utf-8")
+    assert "<svg" in bt_html and "<link" not in bt_html and "http://" not in bt_html and "https://" not in bt_html
+    bt_json_env = json.loads(bt_bundle["json"].read_text(encoding="utf-8"))
+    assert bt_json_env["schema_version"] == "2.0" and bt_json_env["report_type"] == "backtest"
+    assert pl.read_csv(bt_bundle["equity"]).height == panel.n_steps
+    assert pl.read_csv(bt_bundle["round_trips"]).height == metrics_w.n_closed_trades
 
-    assert bt_html_path.exists() and "<svg" in bt_html and "<script" not in bt_html and "<link" not in bt_html
-    assert sig_html_path.exists() and "<svg" in sig_html and "<script" not in sig_html and "<link" not in sig_html
+    fac_bundle = fac_vec_run.export(
+        tmp_path / f"fac_bundle_{matching_mode}", data_format="csv", title="E2E Factor"
+    )
+    assert set(fac_bundle.keys()) == {"markdown", "json", "html", "series"}
+    assert json.loads(fac_bundle["json"].read_text(encoding="utf-8"))["report_type"] == "factor"
+
+    trig_bundle = trig_vec_run.export(
+        tmp_path / f"trig_bundle_{matching_mode}", data_format="json", title="E2E Trigger"
+    )
+    assert set(trig_bundle.keys()) == {"markdown", "json", "html", "series", "triggers"}
+    for p in trig_bundle.values():
+        assert p.exists()
+    trig_html = trig_bundle["html"].read_text(encoding="utf-8")
+    assert "<svg" in trig_html and "<link" not in trig_html and "http://" not in trig_html and "https://" not in trig_html
+    assert json.loads(trig_bundle["json"].read_text(encoding="utf-8"))["report_type"] == "trigger"
+    assert pl.read_json(trig_bundle["triggers"]).height == trig_vec.total_triggers
+
+    # 从 EngineConfig YAML 序列化并重建配置复现完全一致净值
+    eng_cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig.from_dict(bt_w.config))
+    eng_yaml = tmp_path / f"engine_{matching_mode}.yaml"
+    eng_cfg.to_yaml(eng_yaml)
+    reloaded = cqe.EngineConfig.from_file(eng_yaml)
+    bt_replay = cqe.backtest.weights(weights, panel, config=reloaded.backtest).result
+    np.testing.assert_allclose(bt_replay.equity_curve, bt_w.equity_curve, rtol=0.0, atol=1e-12)
 
 
 def test_adjustment_modes_equivalence_and_split_scale_invariance():
@@ -307,20 +362,164 @@ def test_adjustment_modes_equivalence_and_split_scale_invariance():
         enable_t1=False,
     )
 
-    res_ref = cqe.backtest_weights(weights, p_ndarray, config=cfg)
-    m_ref = cqe.analyze_backtest(res_ref).to_dict()
+    run_ref = cqe.backtest.weights(weights, p_ndarray, config=cfg)
+    res_ref = run_ref.result
+    m_ref = run_ref.metrics.to_dict()
     for p_other in (p_sparse, p_af, p_preclose):
         np.testing.assert_allclose(p_other.adj_close, p_ndarray.adj_close, equal_nan=True)
         np.testing.assert_allclose(p_other.ffill_close, p_ndarray.ffill_close, equal_nan=True)
-        res_other = cqe.backtest_weights(weights, p_other, config=cfg)
+        run_other = cqe.backtest.weights(weights, p_other, config=cfg)
+        res_other = run_other.result
         np.testing.assert_allclose(res_other.equity_curve, res_ref.equity_curve, rtol=0.0, atol=1e-9)
         assert res_other.trades.equals(res_ref.trades)
-        assert cqe.analyze_backtest(res_other).to_dict() == m_ref
+        assert run_other.metrics.to_dict() == m_ref
 
     # 物理守恒：拆股除权世界 vs 未拆股等价世界，净值曲线与已实现盈亏完全一致
-    res_unsplit = cqe.backtest_weights(weights, p_unsplit, config=cfg)
-    np.testing.assert_allclose(res_ref.equity_curve, res_unsplit.equity_curve, rtol=0.0, atol=1e-9)
-    m_unsplit = cqe.analyze_backtest(res_unsplit)
-    assert cqe.analyze_backtest(res_ref).total_realized_pnl == pytest.approx(
-        m_unsplit.total_realized_pnl, abs=1e-9
+    run_unsplit = cqe.backtest.weights(weights, p_unsplit, config=cfg)
+    np.testing.assert_allclose(res_ref.equity_curve, run_unsplit.result.equity_curve, rtol=0.0, atol=1e-9)
+    assert run_ref.metrics.total_realized_pnl == pytest.approx(
+        run_unsplit.metrics.total_realized_pnl, abs=1e-9
     )
+
+
+def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Path):
+    """补全端到端缺口：Panel.from_df(LazyFrame) + EventTable 策略消费 + signals_to_weights + 高级归因 + Parquet + compact 暗色报表"""
+    rng = np.random.default_rng(77)
+    n_steps = 80
+    day_ms = 86_400_000
+    start_ms = 1_704_067_200_000  # 2024-01-01 UTC
+    dates = start_ms + np.arange(n_steps, dtype=np.int64) * day_ms
+    symbols = ["sh.600000", "sz.000001", "sz.300001", "sh.688001"]
+
+    rows = []
+    for s_idx, sym in enumerate(symbols):
+        px = 10.0 * np.cumprod(1.0 + rng.normal(0.0015, 0.016, size=n_steps))
+        for t in range(n_steps):
+            c = float(px[t])
+            o = float(c * (1.0 + rng.normal(0.0, 0.003)))
+            rows.append(
+                {
+                    "timestamp": int(dates[t]),
+                    "symbol": sym,
+                    "open": o,
+                    "high": max(o, c) * 1.015,
+                    "low": min(o, c) * 0.985,
+                    "close": c,
+                    "volume": float(rng.uniform(500_000.0, 2_000_000.0)),
+                }
+            )
+    kline_lf = pl.DataFrame(rows).lazy()
+    bench = 3000.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.01, size=n_steps))
+
+    # 构造离散事件表，在多个时间步注入正向净买入事件
+    ev_rows = [
+        {"timestamp": int(dates[t]), "symbol": symbols[t % len(symbols)], "net_buy": 2.5e7}
+        for t in range(8, n_steps - 12, 6)
+    ]
+    ev_df = pl.DataFrame(ev_rows)
+    fld_df = pl.DataFrame({"symbol": symbols, "sector": ["金融", "金融", "科技", "科技"]})
+
+    panel = cqe.Panel.from_df(
+        kline_lf,
+        benchmark=bench,
+        events={"lhb": ev_df},
+        fields={"info": fld_df},
+        event_align_by="day",
+        event_tz="Asia/Shanghai",
+    )
+    assert panel.shape == (n_steps, len(symbols))
+
+    # 1. EventTable 在 generate_signal 中消费（ctx.event + ctx.event_history 防未来切片），产出离散触发信号
+    sym_to_idx = {s: i for i, s in enumerate(symbols)}
+
+    def event_trigger_fn(ctx: cqe.SignalContext) -> np.ndarray:
+        out = np.zeros(ctx.n_symbols, dtype=np.float64)
+        cur_events = ctx.event("lhb")
+        hist_tbl = ctx.event_history("lhb")
+        assert hist_tbl.df.height >= sum(len(v) for v in cur_events.values())
+        for sym, recs in cur_events.items():
+            if any(float(r["net_buy"]) > 1.0e7 for r in recs):
+                out[sym_to_idx[sym]] = 1.0
+        return out
+
+    triggers = cqe.generate_signal(event_trigger_fn, panel, default_value=0.0)
+    assert int(np.sum(triggers > 0)) == len(ev_rows)
+
+    trig_run = cqe.trigger.run(triggers, panel, horizons=(1, 5, 10), entry="open", tz="Asia/Shanghai")
+    trig_res = trig_run.result
+    assert trig_res.total_triggers > 0
+
+    # 2. signals_to_weights 离散触发 -> 权重 -> 双路线回测严格对拍
+    weights = cqe.backtest.signals_to_weights(triggers, max_positions=2)
+    bt_cfg = cqe.BacktestConfig(initial_cash=500_000.0, matching_mode="open", tz="Asia/Shanghai")
+    bt_w_run = cqe.backtest.weights(weights, panel, config=bt_cfg)
+    bt_w = bt_w_run.result
+
+    seen_event_steps: List[int] = []
+
+    def event_strat(ctx: cqe.BarContext) -> None:
+        if ctx.event("lhb"):
+            seen_event_steps.append(ctx.step)
+        ctx.order_target_weights(weights[ctx.step])
+
+    bt_s = cqe.backtest.strategy(event_strat, panel, config=bt_cfg).result
+    assert len(seen_event_steps) == len(ev_rows)
+    np.testing.assert_allclose(bt_s.equity_curve, bt_w.equity_curve, rtol=0.0, atol=1e-9)
+    assert bt_s.trades.equals(bt_w.trades)
+
+    # 3. MetricsConfig 高级归因项全开（IS/OOS + MFE + ExitTiming + Symbol Attribution）
+    m_cfg = cqe.MetricsConfig(
+        risk_free_rate=0.02,
+        split_date="2024-02-15",
+        enable_mfe=True,
+        enable_exit_timing=True,
+        exit_timing_steps=5,
+        tz="Asia/Shanghai",
+    )
+    metrics = bt_w_run.analyze(config=m_cfg)
+    assert metrics.is_oos_summary is not None
+    assert metrics.avg_trade_efficiency is not None
+    assert metrics.exit_timing is not None
+    assert len(metrics.symbol_attribution) > 0
+    m_json = json.loads(json.dumps(metrics.to_dict(), allow_nan=False))
+    assert m_json["is_oos_summary"]["in_sample"]["n_steps"] > 0
+    assert m_json["exit_timing"]["n_valid_trades"] > 0
+
+    # 4. Parquet 归档 + factor.export(raw_factor=..., raw_dtype="float32")
+    raw_factor = np.full(panel.shape, np.nan, dtype=np.float64)
+    raw_factor[5:] = panel.adj_close[5:] / panel.adj_close[:-5] - 1.0
+    fac_run = cqe.factor.run(raw_factor, panel, horizons=(1, 5), quantiles=2, tz="Asia/Shanghai")
+
+    compact_dark = cqe.ReportConfig.compact(theme="dark")
+    bt_bundle = bt_w_run.export(
+        tmp_path / "bt_pq", config=compact_dark, data_format="parquet", title="Compact BT"
+    )
+    fac_bundle = fac_run.export(
+        tmp_path / "fac_pq",
+        config=compact_dark,
+        data_format="parquet",
+        raw_factor=raw_factor,
+        raw_dtype="float32",
+        title="Compact Fac",
+    )
+    trig_bundle = trig_run.export(
+        tmp_path / "trig_pq", config=compact_dark, data_format="parquet", title="Compact Trig"
+    )
+
+    assert pl.read_parquet(bt_bundle["equity"]).height == n_steps
+    assert pl.read_parquet(bt_bundle["round_trips"]).height == metrics.n_closed_trades
+    raw_fac_df = pl.read_parquet(fac_bundle["raw_factor"])
+    assert raw_fac_df.schema["factor"] == pl.Float32
+    assert raw_fac_df.height == int(np.sum(np.isfinite(raw_factor)))
+    assert pl.read_parquet(trig_bundle["triggers"]).height == trig_res.total_triggers
+
+    # 5. 三类 compact + dark HTML 校验与 EngineConfig JSON 往返
+    for bundle in (bt_bundle, fac_bundle, trig_bundle):
+        html = bundle["html"].read_text(encoding="utf-8")
+        assert 'class="theme-dark"' in html
+        assert "<svg" in html and "http://" not in html and "https://" not in html
+
+    eng_cfg = cqe.EngineConfig(backtest=bt_cfg, metrics=m_cfg, report=compact_dark)
+    eng_json = tmp_path / "engine.json"
+    eng_cfg.to_json(eng_json)
+    assert cqe.EngineConfig.from_file(eng_json) == eng_cfg

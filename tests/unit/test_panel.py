@@ -1014,3 +1014,71 @@ class TestUnifiedForwardAdjustmentModes:
 
         assert ev_tbl.to_mask(where=_mutating_pred)[0, 0]
         assert ev_tbl.at_symbol(0, "sh.600000")[0]["val"] == 1
+
+    def test_panel_ops_matrix_dict_to_frame_and_sanitize_edge_cases(self):
+        from cq.engine.panel_ops import matrix_dict_to_frame, nan_safe_float, sanitize_json_value
+
+        dates = np.arange(2, dtype=np.int64) * 86_400_000 + 1_704_067_200_000
+        syms = ["A", "B"]
+
+        # nan_safe_float & sanitize_json_value 全类型分支
+        assert nan_safe_float(None) is None
+        sentinel = object()
+        sanitized = sanitize_json_value(
+            {
+                1: np.bool_(True),
+                2: np.array([1.0, np.nan, np.inf]),
+                3: (np.int64(7), sentinel),
+            }
+        )
+        assert sanitized["1"] is True
+        assert sanitized["2"] == [1.0, None, None]
+        assert sanitized["3"] == [7, sentinel]
+
+        # drop_zero=True + bool/int/float32 混合导出
+        df = matrix_dict_to_frame(
+            dates,
+            syms,
+            {
+                "flag": np.array([[True, False], [False, False]], dtype=np.bool_),
+                "cnt": np.array([[0, 2], [0, 0]], dtype=np.int32),
+                "score": np.array([[0.0, np.nan], [0.0, 1.5]], dtype=np.float64),
+            },
+            drop_nan=True,
+            drop_zero=True,
+            float_dtype="float32",
+        )
+        assert df.height == 3
+        assert df.schema["flag"] == pl.Boolean
+        assert df.schema["cnt"] == pl.Int64
+        assert df.schema["score"] == pl.Float32
+
+        # drop_nan=False & drop_zero=False 全保留
+        df_all = matrix_dict_to_frame(
+            dates, syms, {"x": np.array([[np.nan, 0.0], [1.0, 2.0]])}, drop_nan=False, drop_zero=False
+        )
+        assert df_all.height == 4
+
+        # 空日期与全 NaN 均返回带精确 schema 的空表
+        empty_by_dates = matrix_dict_to_frame(
+            np.empty(0, dtype=np.int64),
+            syms,
+            {
+                "b": np.empty((0, 2), dtype=np.bool_),
+                "i": np.empty((0, 2), dtype=np.int64),
+                "f": np.empty((0, 2), dtype=np.float64),
+            },
+            float_dtype="float32",
+        )
+        assert empty_by_dates.height == 0 and empty_by_dates.schema["f"] == pl.Float32
+
+        empty_by_nan = matrix_dict_to_frame(dates, syms, {"f": np.full((2, 2), np.nan)})
+        assert empty_by_nan.height == 0 and empty_by_nan.schema["f"] == pl.Float64
+
+        # 异常参数 Fail-Fast
+        with pytest.raises(ValueError, match="不能为空"):
+            matrix_dict_to_frame(dates, syms, {})
+        with pytest.raises(ValueError, match="1D"):
+            matrix_dict_to_frame(dates.reshape(1, 2), syms, {"x": np.zeros((2, 2))})
+        with pytest.raises(ValueError, match="形状"):
+            matrix_dict_to_frame(dates, syms, {"x": np.zeros((3, 2))})

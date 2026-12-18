@@ -9,7 +9,7 @@
 - 默认 normalize=False，单行权重和 > 1.0 + 1e-6 立即报错，禁止隐式缩仓。
 """
 
-from typing import Literal, Optional
+from typing import Optional
 import numpy as np
 
 from cq.engine.kernel import (
@@ -29,19 +29,7 @@ def backtest_weights(
     panel: Panel,
     *,
     config: Optional[BacktestConfig] = None,
-    initial_cash: Optional[float] = None,
-    matching_mode: Optional[Literal["open", "close"]] = None,
-    commission_rate: Optional[float] = None,
-    min_commission: Optional[float] = None,
-    stamp_duty_rate: Optional[float] = None,
-    slippage: Optional[float] = None,
-    lot_size: Optional[int] = None,
-    max_volume_ratio: Optional[float] = None,
-    enable_t1: Optional[bool] = None,
-    freq: Optional[str] = None,
-    tz: Optional[str] = None,
     normalize: bool = False,
-    record_positions: Optional[bool] = None,
 ) -> BacktestResult:
     """
     全市场目标权重矩阵向量化回测。
@@ -52,31 +40,13 @@ def backtest_weights(
             - NaN 表示不调仓（Hold，维持现有持仓不变）；
             - 非负数值表示目标占总权益比例（现货多头，拒绝负权重）。
         panel: 统一行情数据面板。
-        config: 可选 `BacktestConfig` 配置对象（所有默认值定义于 `BacktestConfig`）。
-            若同时传入扁平关键字参数，将覆盖 `config` 中对应项。
+        config: 可选 `BacktestConfig` 配置对象（缺省使用 `BacktestConfig()` 默认值）。
         normalize: 超仓保护策略；False 时单行权重和 > 1.0 + 1e-6 立即报错，True 时按比例缩放至 1.0。
     """
     if not isinstance(normalize, bool):
         raise TypeError(f"normalize 必须为 bool，实际为 {type(normalize).__name__}。")
 
-    cfg = resolve_backtest_config(
-        panel=panel,
-        config=config,
-        overrides={
-            "initial_cash": initial_cash,
-            "matching_mode": matching_mode,
-            "commission_rate": commission_rate,
-            "min_commission": min_commission,
-            "stamp_duty_rate": stamp_duty_rate,
-            "slippage": slippage,
-            "lot_size": lot_size,
-            "max_volume_ratio": max_volume_ratio,
-            "enable_t1": enable_t1,
-            "freq": freq,
-            "tz": tz,
-            "record_positions": record_positions,
-        },
-    )
+    cfg = resolve_backtest_config(panel=panel, config=config)
 
     raw_w = np.asarray(weights)
     if raw_w.ndim != 2 or raw_w.shape != panel.shape:
@@ -114,6 +84,9 @@ def backtest_weights(
         t_shares,
         t_prices,
         t_fees,
+        holding_counts,
+        top5_weight,
+        exec_counts,
     ) = run_weights_jit(
         w_mat,
         day_keys,
@@ -156,6 +129,14 @@ def backtest_weights(
         positions_history=pos_history if cfg.record_positions else None,
         benchmark=panel.benchmark,
         config=cfg.to_dict(route="weights", normalize=normalize),
+        holding_counts=holding_counts,
+        top5_weight=top5_weight,
+        execution_stats={
+            "blocked_untradable": int(exec_counts[0]),
+            "clipped_lot_size": int(exec_counts[1]),
+            "clipped_cash": int(exec_counts[2]),
+            "clipped_volume": int(exec_counts[3]),
+        },
         _trade_steps=t_steps,
         _trade_sym_idx=t_syms,
         _trade_side=t_sides,
@@ -163,6 +144,9 @@ def backtest_weights(
         _trade_price=t_prices,
         _trade_fee=t_fees,
         _trade_adj_factor=t_adj_factors,
+        _adj_high=panel.adj_high,
+        _adj_close=panel.adj_close,
+        _ffill_close=panel.ffill_close,
     )
 
 

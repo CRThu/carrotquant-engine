@@ -6,49 +6,61 @@ CarrotQuant Engine (cq.engine)
 
 __version__ = "2.0.0"
 
-from cq.engine.guard import LookaheadBiasError, check_lookahead
-from cq.engine.kernel import BacktestConfig, BacktestResult
-from cq.engine.metrics import PerformanceMetrics, analyze_backtest
-from cq.engine.panel import Panel, infer_limit_masks
-from cq.engine.report import (
-    backtest_to_html,
-    backtest_to_markdown,
-    signal_to_html,
-    signal_to_markdown,
+from cq.engine.api import (
+    BacktestRun,
+    FactorRun,
+    TriggerRun,
+    backtest,
+    factor,
+    trigger,
 )
+from cq.engine.config import (
+    BacktestConfig,
+    EngineConfig,
+    MetricsConfig,
+    ReportConfig,
+)
+from cq.engine.guard import LookaheadBiasError, check_lookahead
+from cq.engine.metrics import PerformanceMetrics
+from cq.engine.panel import Panel, infer_limit_masks
+from cq.engine.result import BacktestResult
 from cq.engine.signal import (
+    FactorResult,
     SignalContext,
-    SignalResult,
-    analyze_signal,
+    TriggerResult,
     generate_signal,
 )
-from cq.engine.strategy import BarContext, backtest_strategy
+from cq.engine.strategy import BarContext
 from cq.engine.tables import EventTable, FieldTable
-from cq.engine.weights import backtest_weights, signals_to_weights, top_k_weights
 
 __all__ = [
+    # 数据底座
     "Panel",
     "EventTable",
     "FieldTable",
     "infer_limit_masks",
+    # 防未来与信号编写
     "LookaheadBiasError",
     "check_lookahead",
     "SignalContext",
-    "SignalResult",
     "generate_signal",
-    "analyze_signal",
-    "BacktestConfig",
-    "BacktestResult",
-    "backtest_weights",
-    "top_k_weights",
-    "signals_to_weights",
     "BarContext",
-    "backtest_strategy",
+    # 统一配置中心
+    "EngineConfig",
+    "BacktestConfig",
+    "MetricsConfig",
+    "ReportConfig",
+    # 三条研究路线统一入口
+    "factor",
+    "trigger",
+    "backtest",
+    # 句柄与结果类型
+    "FactorRun",
+    "TriggerRun",
+    "BacktestRun",
+    "FactorResult",
+    "TriggerResult",
+    "BacktestResult",
     "PerformanceMetrics",
-    "analyze_backtest",
-    "backtest_to_markdown",
-    "backtest_to_html",
-    "signal_to_markdown",
-    "signal_to_html",
     "__version__",
 ]

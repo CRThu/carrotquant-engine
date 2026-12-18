@@ -10,22 +10,26 @@
 
 ```text
 cq/engine/
-├── time_utils.py        # UTC 0 毫秒时间戳解析、格式化、显式 freq 年化映射与 Polars Series 提取
+├── time_utils.py        # UTC 0 毫秒时间戳解析、向量化格式化、显式 freq 年化映射与 Polars Series 提取
+├── config.py            # 统一配置中心 (BacktestConfig / MetricsConfig / ReportConfig / EngineConfig，JSON/YAML 读写)
 ├── tables.py            # EventTable (1:N 离散事件) 与 FieldTable (静态属性/分类)
-├── panel.py             # Panel 统一数据面板 (raw/adj 双视图、adj_factors、can_buy/can_sell、ffill_close、infer_limit_masks)
+├── panel_ops.py         # Panel 纯数组辅助、复权前向填充、infer_limit_masks 与 matrix_dict_to_frame
+├── panel.py             # Panel 统一数据面板 (raw/adj 双视图、adj_factors、can_buy/can_sell、ffill_close)
 ├── context.py           # _BaseStepContext 共享 [:step+1] 只读隔离基类
 ├── guard.py             # LookaheadBiasError 与 check_lookahead 截断前缀防未来校验
-├── signal.py            # SignalContext / generate_signal + analyze_signal / SignalResult (连续/离散双模态)
-├── kernel.py            # BacktestConfig (SSOT) + 单一 Numba 撮合原语 (execute_trade_jit / apply_corporate_action_jit / execute_bar_orders_jit / run_weights_jit) + BacktestResult
+├── signal/              # 信号生成与评估包 (__init__, common: SignalContext/generate_signal, factor: FactorResult/analyze_factor, trigger: TriggerResult/analyze_triggers)
+├── result.py            # BacktestResult 统一回测结果容器 (trades/equity_frame/positions 与只读数组视图)
+├── kernel.py            # 单一 Numba 撮合原语 (execute_trade_jit / apply_corporate_action_jit / execute_bar_orders_jit / run_weights_jit)
 ├── weights.py           # 向量化目标权重回测 (backtest_weights / top_k_weights / signals_to_weights)
 ├── strategy.py          # 事件循环策略回测 (BarContext / backtest_strategy)
-├── metrics.py           # PerformanceMetrics / analyze_backtest (Numba FIFO、基准归因、分年分月收益)
-├── report.py            # 双受众报表 (backtest_to_markdown / backtest_to_html / signal_to_markdown / signal_to_html，纯内联 SVG)
+├── metrics/             # 绩效评估包 (__init__, fifo: Numba FIFO, attribution: 回撤/滚动夏普/毛净值/基准/标的/MFE/ExitTiming/分期/IS-OOS, core: PerformanceMetrics/analyze_backtest)
+├── report/              # 多受众报表与归档包 (__init__, common, svg, backtest, factor, trigger — Markdown/JSON/HTML/Bundle，纯内联 SVG + 热力图)
+├── api.py               # 顶层领域门面 (factor / trigger / backtest 命名空间 + FactorRun / TriggerRun / BacktestRun 统一句柄)
 └── __init__.py          # 顶层纯净导出，零业务逻辑
 ```
 
 严格单向依赖：
-`time_utils -> tables -> panel -> context -> signal / strategy`，`panel -> guard`，`panel -> kernel -> weights / strategy`，`kernel -> metrics -> report`，`signal -> report`。
+`time_utils -> config`，`time_utils -> tables -> panel -> context -> signal/{common, factor, trigger} / strategy`，`panel -> guard`，`config + panel -> kernel -> weights / strategy`，`config + kernel -> metrics -> report/backtest`，`signal/factor -> report/factor`，`signal/trigger -> report/trigger`，`config + report/common + report/svg <- report/{backtest, factor, trigger}`，`signal / weights / strategy / metrics / report -> api -> __init__`。
 
 ## 3. 核心架构不变量
 1. **防未来函数双轨护城河**：
@@ -38,6 +42,13 @@ cq/engine/
 
 ## 4. 开发与测试准则
 - 依赖管理统一使用 `uv`，严禁 `pip install`；版本号由 `[tool.bumpversion]` 统一管理。
+- 完整 API 签名速查与示例见 `skills/cqengine/SKILL.md` 及 `docs/`（`panel.md`、`signal.md`、`backtest.md`、`report.md`）。
+- **公共 API 变更全仓同步清单**：凡调整顶层导出、配置模型或报表契约，必须同步检查并更新以下全部目标，严禁遗漏：
+  - `docs/` 与 `README.md`
+  - `skills/cqengine/SKILL.md` 与全局 `C:\Users\Carrot\.gemini\config\skills\cqengine\SKILL.md`
+  - `examples/`（`run_backtest_demo.py`、`cqdata_integration_demo.py`、`benchmark.py`）
+  - `cross_validation/`（`common.py`、`verify_*.py`、`README.md`）
+  - `demo_reports/`（如 `demo_reports/quantprod_ma/run_quantprod_ma_demo.py`）
 - 测试套件 100% 使用内存构造，不依赖外部磁盘 `data/` 路径。
 - 运行测试与分支覆盖率：
 

@@ -78,41 +78,78 @@ sig = generate_signal(breakout_with_cooldown, panel, default_value=0.0)
 
 ---
 
-## 3. 统一信号评估 (`analyze_signal` -> `SignalResult`)
+## 3. 连续因子路线 (`cqe.factor.run` -> `FactorRun`)
+
+适用于横截面连续打分矩阵（如动量、均线偏离度、估值、三档打分等）：
 
 ```python
-from cq.engine import analyze_signal
+import cq.engine as cqe
 
-res = analyze_signal(
-    signal,
+fac = cqe.factor.run(
+    score,
     panel,
-    mode="auto",                 # "auto" | "continuous" | "discrete"
     horizons=(1, 5, 10, 20),     # 远期持有周期（自动去重升序，最小周期为主周期）
-    quantiles=5,                 # 连续因子分组数
-    entry="open",                # 默认 "open"（t 信号 t+1 开盘入场），可选 "close"
-    respect_tradable=True,       # 默认过滤入场日不可买/不可卖标的
-    freq="1d",                   # 显式周期标识（如 "1d"/"1w"/"1m"/"5m"，默认 "1d"）
+    quantiles=5,                 # 横截面分组数（>= 2）
+    entry="open",                # 默认 "open"（t 步因子 t+1 开盘入场），可选 "close"
+    respect_tradable=True,       # 默认过滤入场日不可买标的
+    freq="1d",                   # 显式周期标识（用于多空/超额夏普年化换算）
     annualization_factor=None,   # 可选显式年化因子（传入时覆盖 freq 映射）
+    tz="UTC",                    # IANA 时区（明细 datetime 列格式化）
 )
 
-print(res.to_markdown())  # Agent / 终端紧凑摘要
-summary = res.to_dict()   # JSON 可序列化字典
+print(fac.to_markdown(title="Momentum"))  # 可配置 Markdown 摘要
+fac.to_html(path="reports/factor.html")   # 交互式 HTML
+fac.export("artifacts/factor", data_format="parquet", raw_factor=score)
+
+res = fac.result                          # 底层 FactorResult
+summary = res.to_dict()                   # 严格 JSON 安全摘要字典
+series_df = res.series_frame              # 惰性逐 Bar 评估时序表（覆盖率、IC/RankIC、多空与 Top 超额净值）
 ```
+
+### `FactorResult` 指标清单
+- `ic_summary[h]`：`n_obs`、`ic_mean`、`ic_std`、`icir`、`ic_win_rate`、`ic_t_stat` 及对应 `rank_ic_*`
+- `ic_series[h]` / `rank_ic_series[h]`：`(T,)` 逐期 IC 序列
+- `quantile_returns[h]`：`(Q,)` 各分组均值收益；`quantile_monotonicity[h]`：分组单调性（Spearman）
+- `long_short_summary[h]`：Top - Bottom 多空收益均值、标准差、年化夏普与最大回撤（`max_drawdown`）
+- `top_excess_summary[h]` / `top_excess_cum_returns`：Top 分组纯多头相对截面等权均值超额（`mean`、`std`、`sharpe`、`win_rate` 与累计超额净值）
+- `quantile_cum_returns` / `long_short_cum_returns`：主周期（去重升序后的 `horizons[0]`）分组与多空累计净值曲线（含归零防翻转保护）
+- `rank_autocorr` / `rank_autocorr_lags` (Lag 1/5/10) / `quantile_turnover` / `top_quantile_turnover` / `distribution` / `coverage`：信号多阶自相关、全分组日均换手率、因子值全样本分布摘要与覆盖率
+- 自动诊断告警 (`warnings`)：低覆盖率（<10%）、截面样本不足（<20 期）、并列值过多导致空分组桶、Top 组高换手（>70%）。
+
+---
+
+## 4. 离散触发路线 (`cqe.trigger.run` -> `TriggerRun`)
+
+适用于稀疏事件择时矩阵（有限值严格限定为 `-1` 做空、`0` 无触发、`+1` 做多或布尔值）：
+
+```python
+import cq.engine as cqe
+
+trig = cqe.trigger.run(
+    triggers,
+    panel,
+    horizons=(1, 5, 10, 20),     # 远期持有周期（自动去重升序）
+    entry="open",                # 默认 "open"（t 步触发 t+1 开盘入场），可选 "close"
+    respect_tradable=True,       # 默认过滤入场日不可买（做多）或不可卖（做空）标的
+    tz="UTC",                    # IANA 时区（月度时间等权分组与明细 datetime 列格式化）
+)
+
+print(trig.to_markdown(title="Breakout"))  # 可配置 Markdown 摘要
+trig.to_html(path="reports/trigger.html")  # 交互式 HTML
+trig.export("artifacts/trigger", data_format="parquet")
+
+res = trig.result                          # 底层 TriggerResult
+summary = res.to_dict()                    # 严格 JSON 安全摘要字典
+triggers_df = res.triggers                 # 惰性逐笔触发打点表（含 entry_price 与各期 ret/mae/mfe）
+series_df = res.series_frame               # 惰性逐 Bar 覆盖率与触发计数表
+```
+
+### `TriggerResult` 指标清单
+- `total_triggers` / `total_long` / `total_short` / `active_days` / `peak_horizon`（按月度时间等权收益自动选取的最优持有期）/ `trigger_counts_series` / `monthly_returns`（最优持有期月度均值收益表，供 HTML 月度热力图渲染）
+- `horizon_stats[h]`：全样本口径（`n_triggers`、`n_long`、`n_short`、`mean_return`、`median_return`、`std_return`、`t_stat`、`win_rate`、`profit_factor`、`payoff_ratio`、`p10_return`、`p90_return`、`avg_mae`、`avg_mfe`、多空拆分 `long_*`/`short_*`）与月度时间等权口径（`time_weighted_mean_return`、`time_weighted_win_rate`、`n_active_months`）
+- `event_study` / `filter_stats` / `cluster_stats`：`T-pre..T+post` 事件研究平均累计收益/标准误/超额路径、涨跌停/停牌拦截统计与同标的连续触发聚簇间隔统计
+- 自动诊断告警 (`warnings`)：零触发、总触发次数过少（<30 次）或不可交易拦截率过高（>10%）。
 
 ### 入场与远期收益口径（基于后复权价）
 - **`entry="open"`（默认，防未来）**：`t` 步信号以 `adj_open[t+1]` 入场，`adj_open[t+1+h]` 离场；开启 `respect_tradable=True` 时，连续因子与离散做多要求 `can_buy[t+1] == True`，离散做空要求 `can_sell[t+1] == True`。
 - **`entry="close"`（显式可选）**：`t` 步信号以 `adj_close[t]` 入场，`adj_close[t+h]` 离场；可交易过滤对齐至 `t` 步。
-
-### 自动路由与指标清单
-- **`mode="auto"`**：若所有有限值均属于 `{-1, 0, 1}`（含布尔矩阵），自动路由至 `discrete`，否则路由至 `continuous`。若全为 `NaN` 则显式抛 `ValueError`。
-- **连续因子 (`continuous`)**：
-  - `ic_summary[h]`：`n_obs`、`ic_mean`、`ic_std`、`icir`、`ic_win_rate`、`ic_t_stat` 及对应 `rank_ic_*`
-  - `ic_series[h]` / `rank_ic_series[h]`：`(T,)` 逐期 IC 序列
-  - `quantile_returns[h]`：`(Q,)` 各分组均值收益；`quantile_monotonicity[h]`：分组单调性（Spearman）
-  - `long_short_summary[h]`：Top - Bottom 多空收益均值、标准差与年化夏普
-  - `quantile_cum_returns` / `long_short_cum_returns`：主周期（去重升序后的 `horizons[0]`）分组与多空累计净值曲线（含归零防翻转保护）
-  - `rank_autocorr` / `top_quantile_turnover` / `coverage`：信号自相关、Top 组日均换手率与覆盖率
-- **离散触发 (`discrete`)**：
-  - `total_triggers` / `total_long` / `total_short` / `active_days` / `trigger_counts_series`
-  - `horizon_stats[h]`：`n_triggers`、`n_long`、`n_short`、`mean_return`、`median_return`、`std_return`、`win_rate`、`profit_factor`、`avg_mae`（平均最大不利偏移）、`avg_mfe`（平均最大有利偏移）
-- **自动诊断告警 (`warnings`)**：自动标记低覆盖率（<10%）、截面样本不足（<20 期）、Top 组高换手（>70%）及离散触发过少（<30 次）等风险。

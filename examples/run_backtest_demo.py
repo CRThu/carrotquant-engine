@@ -3,10 +3,10 @@ CarrotQuant Engine 端到端研究闭环示例
 
 覆盖核心基本用法：
 1. 构建带 extra / events / fields 三模态的内存 Panel，并按板块回调推导涨跌停掩码；
-2. 路线 A（向量化）：动量因子 + check_lookahead 防未来自检 + analyze_signal 连续因子评估；
-3. 路线 B（状态机）：带冷却期的突破信号 generate_signal + analyze_signal 离散触发评估；
-4. 双路线回测：backtest_weights（top_k_weights）与 backtest_strategy（order_target_weights 批量下单）；
-5. 绩效归因 analyze_backtest + Agent Markdown 摘要 + 可选离线单文件 HTML 报告。
+2. 路线一（连续因子）：动量因子 + check_lookahead 防未来自检 + cqe.factor.run；
+3. 路线二（离散触发）：带冷却期的突破信号 generate_signal + cqe.trigger.run；
+4. 路线三（双实现回测）：cqe.backtest.weights（top_k_weights）与 cqe.backtest.strategy（order_target_weights 批量下单）；
+5. 统一句柄归因（.metrics）+ Agent Markdown 摘要（.to_markdown）+ 可选离线单文件 HTML 报告（.to_html）。
 """
 
 from pathlib import Path
@@ -92,26 +92,26 @@ def main() -> None:
     print(f"[Fields 反查] 科技行业标的: {tech_syms}")
     print(f"[Panel 索引] {tech_syms[0]} 末日收盘价: {panel['close', -1, tech_syms[0]]:.2f}\n")
 
-    # 1. 向量化信号：防未来自检 + 连续因子统计评估
+    # 1. 路线一：连续因子研究（向量化 + check_lookahead + cqe.factor.run）
     score = cqe.check_lookahead(momentum_factor, panel, sample_steps=5)
-    sig_cont = cqe.analyze_signal(score, panel, mode="continuous", horizons=(1, 5, 10), quantiles=4)
-    print(sig_cont.to_markdown())
+    fac = cqe.factor.run(score, panel, horizons=(1, 5, 10), quantiles=4)
+    print(fac.to_markdown(title="5D Momentum Factor"))
     print()
 
-    # 2. 状态机循环信号：离散触发统计评估（含 MAE/MFE）
+    # 2. 路线二：离散触发研究（状态机循环 + cqe.trigger.run）
     discrete_sig = cqe.generate_signal(breakout_with_cooldown, panel, default_value=0.0)
-    sig_disc = cqe.analyze_signal(discrete_sig, panel, mode="discrete", horizons=(1, 5, 10))
-    print(sig_disc.to_markdown())
+    trig = cqe.trigger.run(discrete_sig, panel, horizons=(1, 5, 10))
+    print(trig.to_markdown(title="5D Breakout Trigger"))
     print()
 
-    # 3. 路线 A：目标权重矩阵回测（每 5 日调仓 Top-3 等权）
-    weights = cqe.top_k_weights(score, k=3, rebalance_every=5)
-    bt_weights = cqe.backtest_weights(weights, panel, initial_cash=1_000_000.0, matching_mode="open")
-    metrics_w = cqe.analyze_backtest(bt_weights)
-    print(cqe.backtest_to_markdown(bt_weights, metrics_w, title="Route A: 5D Momentum Top-3 (Weights)"))
+    # 3. 路线三（实现 A）：目标权重矩阵回测（每 5 日调仓 Top-3 等权）
+    bt_cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open")
+    weights = cqe.backtest.top_k_weights(score, k=3, rebalance_every=5)
+    bt_weights = cqe.backtest.weights(weights, panel, config=bt_cfg)
+    print(bt_weights.to_markdown(title="Route A: 5D Momentum Top-3 (Weights)"))
     print()
 
-    # 4. 路线 B：事件循环策略回测（演示 BarContext.order_target_weights 宽标的池向量化下单）
+    # 4. 路线三（实现 B）：事件循环策略回测（演示 BarContext.order_target_weights 宽标的池向量化下单）
     def on_bar(ctx: cqe.BarContext) -> None:
         if ctx.step < 5 or ctx.step % 5 != 0:
             return
@@ -124,15 +124,15 @@ def main() -> None:
             w[top] = 1.0 / top.size
         ctx.order_target_weights(w)
 
-    bt_strat = cqe.backtest_strategy(on_bar, panel, initial_cash=1_000_000.0, matching_mode="open")
-    metrics_s = cqe.analyze_backtest(bt_strat)
-    print(cqe.backtest_to_markdown(bt_strat, metrics_s, title="Route B: 5D Momentum Top-3 (Strategy)"))
+    bt_strat = cqe.backtest.strategy(on_bar, panel, config=bt_cfg)
+    print(bt_strat.to_markdown(title="Route B: 5D Momentum Top-3 (Strategy)"))
 
     # 5. 可选：导出单文件离线 HTML 报告
     out_dir = Path("reports")
     if out_dir.exists():
-        cqe.backtest_to_html(bt_weights, metrics_w, path=out_dir / "demo_backtest.html", title="5D Momentum Top-3")
-        cqe.signal_to_html(sig_cont, path=out_dir / "demo_signal.html", title="5D Momentum Factor")
+        bt_weights.to_html(path=out_dir / "demo_backtest.html", title="5D Momentum Top-3")
+        fac.to_html(path=out_dir / "demo_factor.html", title="5D Momentum Factor")
+        trig.to_html(path=out_dir / "demo_trigger.html", title="5D Breakout Trigger")
         print(f"\n已导出离线 HTML 报告至: {out_dir.resolve()}")
     else:
         print("\n提示：当前目录不存在 reports/，跳过 HTML 导出（创建 reports/ 后重跑即可生成）。")

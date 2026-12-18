@@ -115,8 +115,9 @@ def test_strategy_chaos_anti_lookahead(matching_mode: str):
         for i in range(ctx.n_symbols):
             ctx.order_target_percent(i, 0.8 if i == best else 0.0)
 
-    r_clean = cqe.backtest_strategy(strat, panel, matching_mode=matching_mode)
-    r_chaos = cqe.backtest_strategy(strat, chaos_panel, matching_mode=matching_mode)
+    cfg = cqe.BacktestConfig(matching_mode=matching_mode)
+    r_clean = cqe.backtest.strategy(strat, panel, config=cfg).result
+    r_chaos = cqe.backtest.strategy(strat, chaos_panel, config=cfg).result
 
     np.testing.assert_array_equal(r_clean.equity_curve[: t_cut + 1], r_chaos.equity_curve[: t_cut + 1])
     np.testing.assert_array_equal(r_clean.cash_curve[: t_cut + 1], r_chaos.cash_curve[: t_cut + 1])
@@ -140,13 +141,14 @@ def test_weights_chaos_anti_lookahead(matching_mode: str):
         # 严格无未来动量得分（t 步仅用 t 与 t-2）
         score = np.full(p.shape, np.nan)
         score[2:] = p.adj_close[2:] / p.adj_close[:-2] - 1.0
-        return cqe.top_k_weights(score, k=2, rebalance_every=2)
+        return cqe.backtest.top_k_weights(score, k=2, rebalance_every=2)
 
     w_clean = make_weights(panel)
     w_chaos = make_weights(chaos_panel)
 
-    r_clean = cqe.backtest_weights(w_clean, panel, matching_mode=matching_mode)
-    r_chaos = cqe.backtest_weights(w_chaos, chaos_panel, matching_mode=matching_mode)
+    cfg = cqe.BacktestConfig(matching_mode=matching_mode)
+    r_clean = cqe.backtest.weights(w_clean, panel, config=cfg).result
+    r_chaos = cqe.backtest.weights(w_chaos, chaos_panel, config=cfg).result
 
     np.testing.assert_array_equal(r_clean.equity_curve[: t_cut + 1], r_chaos.equity_curve[: t_cut + 1])
     np.testing.assert_array_equal(r_clean.cash_curve[: t_cut + 1], r_chaos.cash_curve[: t_cut + 1])
@@ -180,8 +182,9 @@ def test_open_mode_execution_does_not_peek_intraday_close():
     w[0] = [0.5, 0.0]
     w[1] = [np.nan, 0.5]
 
-    r1 = cqe.backtest_weights(w, p1, matching_mode="open")
-    r2 = cqe.backtest_weights(w, p2, matching_mode="open")
+    cfg = cqe.BacktestConfig(matching_mode="open")
+    r1 = cqe.backtest.weights(w, p1, config=cfg).result
+    r2 = cqe.backtest.weights(w, p2, config=cfg).result
 
     # t=2 开盘成交的股数、成交价、手续费与现金必须完全一致（未偷看 close[2, 0]）
     assert r1.cash_curve[2] == r2.cash_curve[2]
@@ -196,8 +199,8 @@ def test_open_mode_execution_does_not_peek_intraday_close():
         elif ctx.step == 1:
             ctx.order_target_percent(1, 0.5)
 
-    s1 = cqe.backtest_strategy(on_bar, p1, matching_mode="open")
-    s2 = cqe.backtest_strategy(on_bar, p2, matching_mode="open")
+    s1 = cqe.backtest.strategy(on_bar, p1, config=cfg).result
+    s2 = cqe.backtest.strategy(on_bar, p2, config=cfg).result
     assert s1.cash_curve[2] == s2.cash_curve[2]
     assert s1.positions_history is not None and s2.positions_history is not None
     np.testing.assert_array_equal(s1.positions_history[2], s2.positions_history[2])
@@ -231,7 +234,7 @@ def test_bar_context_readonly_and_event_boundary_isolation():
             for s in range(ev_hist.n_steps):
                 assert "s1" not in ev_hist.at(s)
 
-    cqe.backtest_strategy(malicious_bar, panel)
+    cqe.backtest.strategy(malicious_bar, panel)
 
 
 def test_generate_signal_chaos_anti_lookahead():
@@ -266,8 +269,9 @@ def test_open_mode_suspended_ex_div_does_not_peek_intraday_close():
     w[0] = [0.5, 0.0]
     w[1] = [np.nan, 0.25]
 
-    r1 = cqe.backtest_weights(w, p1, matching_mode="open")
-    r2 = cqe.backtest_weights(w, p2, matching_mode="open")
+    cfg = cqe.BacktestConfig(matching_mode="open")
+    r1 = cqe.backtest.weights(w, p1, config=cfg).result
+    r2 = cqe.backtest.weights(w, p2, config=cfg).result
     assert r1.cash_curve[2] == r2.cash_curve[2]
     assert r1.positions_history is not None and r2.positions_history is not None
     np.testing.assert_array_equal(r1.positions_history[2], r2.positions_history[2])
@@ -279,8 +283,8 @@ def test_open_mode_suspended_ex_div_does_not_peek_intraday_close():
         elif ctx.step == 1:
             ctx.order_target_percent(1, 0.25)
 
-    s1 = cqe.backtest_strategy(on_bar, p1, matching_mode="open")
-    s2 = cqe.backtest_strategy(on_bar, p2, matching_mode="open")
+    s1 = cqe.backtest.strategy(on_bar, p1, config=cfg).result
+    s2 = cqe.backtest.strategy(on_bar, p2, config=cfg).result
     assert s1.cash_curve[2] == s2.cash_curve[2]
     assert s1.positions_history is not None and s2.positions_history is not None
     np.testing.assert_array_equal(s1.positions_history[2], s2.positions_history[2])

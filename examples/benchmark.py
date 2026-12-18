@@ -51,9 +51,9 @@ def _cells_per_sec(total_cells: int, fn: Callable[[], object], repeats: int = 5)
 
 def _warmup() -> None:
     p = _build_panel(30, 10, seed=1)
-    w = cqe.top_k_weights(p.adj_close, k=3, rebalance_every=5)
-    cqe.backtest_weights(w, p)
-    cqe.backtest_strategy(lambda ctx: ctx.order_target_weights(w[ctx.step]), p)
+    w = cqe.backtest.top_k_weights(p.adj_close, k=3, rebalance_every=5)
+    cqe.backtest.weights(w, p)
+    cqe.backtest.strategy(lambda ctx: ctx.order_target_weights(w[ctx.step]), p)
 
 
 def main() -> None:
@@ -72,7 +72,7 @@ def main() -> None:
         return out
 
     score = mom_vec(panel)
-    weights = cqe.top_k_weights(score, k=20, rebalance_every=5)
+    weights = cqe.backtest.top_k_weights(score, k=20, rebalance_every=5)
 
     sig_empty_vec = _cells_per_sec(total_cells, lambda: np.zeros(panel.shape, dtype=np.float64))
     sig_empty_loop = _cells_per_sec(total_cells, lambda: cqe.generate_signal(lambda ctx: zero_vec, panel))
@@ -86,13 +86,13 @@ def main() -> None:
         ),
     )
 
-    bt_empty_vec = _cells_per_sec(total_cells, lambda: cqe.backtest_weights(nan_weights, panel))
-    bt_empty_loop = _cells_per_sec(total_cells, lambda: cqe.backtest_strategy(lambda ctx: None, panel))
+    bt_empty_vec = _cells_per_sec(total_cells, lambda: cqe.backtest.weights(nan_weights, panel))
+    bt_empty_loop = _cells_per_sec(total_cells, lambda: cqe.backtest.strategy(lambda ctx: None, panel))
 
-    bt_mom_vec = _cells_per_sec(total_cells, lambda: cqe.backtest_weights(weights, panel))
+    bt_mom_vec = _cells_per_sec(total_cells, lambda: cqe.backtest.weights(weights, panel))
     bt_mom_loop = _cells_per_sec(
         total_cells,
-        lambda: cqe.backtest_strategy(lambda ctx: ctx.order_target_weights(weights[ctx.step]), panel),
+        lambda: cqe.backtest.strategy(lambda ctx: ctx.order_target_weights(weights[ctx.step]), panel),
     )
 
     print(f"\n### 热路径性能基准 (T={n_steps} × N={n_symbols} = {total_cells:,} cells)\n")

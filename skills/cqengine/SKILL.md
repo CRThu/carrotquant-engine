@@ -5,11 +5,23 @@ description: Lightweight, anti-lookahead quant signal discovery, dual-route back
 
 # CarrotQuant Engine (`cq.engine`)
 
-面向 AI Agent 与量化研究的轻量级防未来信号发掘、双路线回测与双受众报表引擎。与 `cq.data` 通过 `MatrixData` 鸭子类型零拷贝对接，零硬依赖。
+面向 AI Agent 与量化研究的轻量级防未来研究引擎（与 `cq.data` 通过 `MatrixData` 鸭子类型零拷贝对接，零硬依赖）。
 
-## 1. 核心数据底座 (`Panel` + `EventTable` + `FieldTable`)
+顶层收敛为**三条独立研究路线**，各自支持**向量化**与**循环状态机**两种实现，均返回统一句柄（`.result` 取数据、`.to_markdown()`/`.to_json()`/`.to_html()` 渲染、`.export(...)` 一键归档）：
+- `cqe.factor.run(...) -> FactorRun`（连续横截面因子：IC / RankIC / 分层 / 多空）
+- `cqe.trigger.run(...) -> TriggerRun`（离散触发事件 `-1/0/+1` 或 `bool`：胜率 / 盈亏比 / MAE / MFE）
+- `cqe.backtest.weights(...)` / `cqe.backtest.strategy(...) -> BacktestRun`（现货多头撮合回测 + `.metrics` / `.analyze(...)` 归因）
+
+- **独立研究环境安装**（`uv`）：
+  - `carrotquant-engine`: `https://github.com/CRThu/carrotquant-engine.git`
+  - `carrotquant-data`: `https://github.com/CRThu/carrotquant-data.git`
+
+---
+
+## 1. 共享底座 (`Panel` + `EngineConfig`)
 
 ```python
+import numpy as np
 import cq.data
 import cq.engine as cqe
 
@@ -31,16 +43,15 @@ df_ind = cq.data.fields.read(market="ashare", domain="industry", source="baostoc
 
 panel = cqe.Panel.from_matrix(
     raw=m_raw,
-    adj_factors=factors,         # 支持 AdjustmentFactors / 稀疏事件表 DataFrame / (T, N) 矩阵；或日线+ adj_from_pre_close=True（分钟线须用 adj_factors）
+    adj_factors=factors,         # 支持 AdjustmentFactors / 稀疏事件表 DataFrame / (T, N) 矩阵；或日线+ adj_from_pre_close=True
     adj_tz="Asia/Shanghai",      # 稀疏事件表按自然日对齐的时区（默认 "UTC"）
     benchmark=m_bench,
     events={"lhb": df_lhb},
     fields={"industry": df_ind},
-    event_align_by="day",        # 日线事件含盘中/盘后时间戳时用 "day"（默认 "exact" 需毫秒精确相等）
+    event_align_by="day",        # 日线事件含盘中/盘后时间戳时用 "day"（默认 "exact"）
     event_tz="Asia/Shanghai",
 )
 # 独立脚本/内存构造可直接用：panel = cqe.Panel.from_df(df, adj_factor_col="adj_factor")
-# 推导非对称涨跌停掩码（支持 float / Callable[[str], float] / (N,) / (T, N)，+np.inf 表示无限制）
 can_buy, can_sell = cqe.infer_limit_masks(
     panel,
     limit_pct=lambda s: 0.298 if s.startswith("bj.") else (
@@ -48,38 +59,82 @@ can_buy, can_sell = cqe.infer_limit_masks(
     ),
 )
 panel = panel.with_tradable(can_buy=can_buy, can_sell=can_sell)
+
+# 统一配置中心（EngineConfig / BacktestConfig / MetricsConfig / ReportConfig）
+# 均支持 from_dict / from_json(text) / from_yaml(text) / from_file(path) 单入口，零路径猜测
+# ReportConfig 按大类（Tab 级）bool 开关控制（如 bt_trades=False），或 ReportConfig.compact(theme="dark")
+eng_cfg = cqe.EngineConfig.from_file("configs/exp.yaml")  # 或直接默认构造 cqe.EngineConfig()
 ```
 
 ### 统一取数契约
-- **矩阵模态 (`Panel` / `ctx`)**：axis 0 永远是时间，axis 1 永远是标的。
+- **矩阵模态 (`Panel` / `ctx`)**：axis 0 为时间，axis 1 为标的。
   - `panel.close` / `panel.adj_close`（未传 `adj_factors` 且未开启 `adj_from_pre_close` 时零拷贝共享 `close`，`panel.has_adj=False`）
-  - `panel["adj_close"]`、`panel["pe"]`、`panel["adj_close", -20:, "sh.600000"]`
-  - 在 `SignalContext` / `BarContext` 中，所有行情、掩码与 `extra` 均为截至当前步 `[:step+1]` 的零拷贝只读视图：
-    - `ctx.close[-1]`（当前步 `(N,)`）、`ctx.adj_close[-20:]`（近 20 步 `(<=20, N)`）
-    - `ctx["pe", -1]`、`ctx["close", -1, "sh.600000"]`、`ctx["adj_close", -20:, "sh.600000"]`
+  - `panel["adj_close"]`、`panel["pe"]`、`panel["adj_close", -20:, "sh.600000"]`、`panel.matrix_to_frame({"alpha": score})`
+  - 在 `SignalContext` / `BarContext` 中，所有行情、掩码与 `extra` 均为截至当前步 `[:step+1]` 的零拷贝只读视图：`ctx.close[-1]`、`ctx.adj_close[-20:]`、`ctx["pe", -1]`、`ctx["adj_close", -20:, "sh.600000"]`。
 - **表格模态 (`FieldTable` / `EventTable`)**：
-  - 通用正/反查直接返回标准 `pl.DataFrame`：`ft.query(symbol="sh.600000")["industry"]`、`ft.query(industry="银行")["symbol"]`，复杂筛选直接用 `ft.df` / `et.df`（`ctx.event_history(name).df` 严格截断至 `[:step+1]`）。
-  - 向量化对齐导出：`ft.mask("industry", ["银行", "非银"])`、`ft.labels("industry")`、`et.to_mask(where=lambda r: r["net_buy"] is not None and r["net_buy"] > 1e7)`、`et.to_matrix("net_buy", agg="sum")`。
+  - 正/反查返回标准 `pl.DataFrame`：`ft.query(symbol="sh.600000")["industry"]`、`ft.query(industry="银行")["symbol"]`；`ctx.event_history(name).df` 严格截断至 `[:step+1]`。
+  - 向量化对齐：`ft.mask("industry", ["银行", "非银"])`、`ft.labels("industry")`、`et.to_mask(where=...)`、`et.to_matrix("net_buy", agg="sum")`。
 
 ---
 
-## 2. 信号发掘与防未来自检
+## 2. 路线一：连续因子研究 (`cqe.factor`)
 
-### 路线 A：向量化信号 + `check_lookahead`
+### 实现 A：向量化 + `check_lookahead`
 ```python
-import numpy as np
-
-def momentum_20d(panel: cqe.Panel) -> np.ndarray:
-    out = np.full(panel.shape, np.nan, dtype=np.float64)
-    if panel.n_steps > 20:
-        out[20:] = panel.adj_close[20:] / panel.adj_close[:-20] - 1.0
+def momentum_20d(p: cqe.Panel) -> np.ndarray:
+    out = np.full(p.shape, np.nan, dtype=np.float64)
+    if p.n_steps > 20:
+        out[20:] = p.adj_close[20:] / p.adj_close[:-20] - 1.0
     return out
 
-# 截断前缀一致性检验（捕获任何未来函数，直接返回全量矩阵）
 score = cqe.check_lookahead(momentum_20d, panel, sample_steps=5)
 ```
 
-### 路线 B：状态机循环信号 (`generate_signal`)
+### 实现 B：状态机循环 (`generate_signal`)
+```python
+def momentum_20d_loop(ctx: cqe.SignalContext) -> np.ndarray:
+    if ctx.step < 20:
+        return np.full(ctx.n_symbols, np.nan, dtype=np.float64)
+    return ctx.adj_close[-1] / ctx.adj_close[-21] - 1.0
+
+score = cqe.generate_signal(momentum_20d_loop, panel, default_value=np.nan)
+```
+
+### 评估与导出 (`FactorRun`)
+```python
+fac = cqe.factor.run(
+    score, panel,
+    horizons=(1, 5, 10, 20),
+    quantiles=5,
+    entry="open",             # 默认 t 步因子 t+1 开盘入场（防未来）
+    respect_tradable=True,
+    freq="1d",                # "1d"|"1w"|"1M"|"1m"|"5m"|"15m"|"30m"|"60m"|"1h"（可传 annualization_factor 覆盖）
+    tz="Asia/Shanghai",
+)
+# 取数：fac.result（FactorResult，含 ic_summary / to_dict() / series_frame）
+print(fac.to_markdown(config=eng_cfg.report, title="20D Momentum"))
+fac.to_json(path="reports/factor.json")
+fac.to_html(config=eng_cfg.report, path="reports/factor.html")
+fac.export("artifacts/factor", config=eng_cfg.report, data_format="parquet", raw_factor=score)
+```
+
+---
+
+## 3. 路线二：离散触发研究 (`cqe.trigger`)
+
+### 实现 A：向量化 + `check_lookahead`
+```python
+def breakout_vec(p: cqe.Panel) -> np.ndarray:
+    out = np.zeros(p.shape, dtype=np.float64)
+    for t in range(5, p.n_steps):
+        prev_high = np.nanmax(p.adj_high[t - 5 : t], axis=0)
+        out[t, p.adj_close[t] > prev_high] = 1.0
+    return out
+
+sig = cqe.check_lookahead(breakout_vec, panel, sample_steps=5)
+```
+
+### 实现 B：状态机循环 (`generate_signal`)
 ```python
 def breakout_cooldown(ctx: cqe.SignalContext) -> np.ndarray:
     cd = ctx.state.setdefault("cd", np.zeros(ctx.n_symbols, dtype=np.int64))
@@ -94,38 +149,54 @@ def breakout_cooldown(ctx: cqe.SignalContext) -> np.ndarray:
 sig = cqe.generate_signal(breakout_cooldown, panel, default_value=0.0)
 ```
 
-### 统一信号统计评估 (`analyze_signal`)
+### 评估与导出 (`TriggerRun`)
 ```python
-sig_res = cqe.analyze_signal(
-    score, panel,
-    mode="auto",              # "auto" | "continuous" | "discrete"
+trig = cqe.trigger.run(
+    sig, panel,               # 有限值限定为 -1/0/+1 或 bool
     horizons=(1, 5, 10, 20),
-    quantiles=5,
-    entry="open",             # 默认 t 信号 t+1 开盘入场（防未来）
+    entry="open",
     respect_tradable=True,
-    freq="1d",                # 显式周期："1d"|"1w"|"1M"|"1m"|"5m"|"15m"|"30m"|"60m"|"1h"（非 A 股分钟线可显式传 annualization_factor 覆盖）
+    tz="Asia/Shanghai",
 )
-print(cqe.signal_to_markdown(sig_res, title="20D Momentum"))  # Agent 紧凑摘要（或 sig_res.to_markdown() / sig_res.to_dict()）
+# 取数：trig.result（TriggerResult，含 horizon_stats / to_dict() / triggers / series_frame）
+print(trig.to_markdown(config=eng_cfg.report, title="5D Breakout"))
+trig.to_json(path="reports/trigger.json")
+trig.to_html(config=eng_cfg.report, path="reports/trigger.html")
+trig.export("artifacts/trigger", config=eng_cfg.report, data_format="parquet")
 ```
 
 ---
 
-## 3. 双路线回测（共享单一 Numba 撮合内核）
+## 4. 路线三：策略回测研究 (`cqe.backtest`，共享单一 Numba 撮合内核)
 
-### 路线 A：向量化目标权重回测 (`backtest_weights`)
+```python
+cfg = cqe.BacktestConfig(
+    initial_cash=1_000_000.0,
+    matching_mode="open",        # "open" | "close"
+    commission_rate=0.0003,      # 双边佣金率（min_commission=5.0）
+    stamp_duty_rate=0.0005,      # 卖出印花税率
+    slippage=0.0002,             # 单边滑点比例（非 bps）
+    lot_size=100,                # 交易手数（非 A 股可设 1）
+    max_volume_ratio=0.1,        # 单 Bar 最大成交量占比
+    enable_t1=True,              # A 股自然日 T+1（非 A 股可设 False）
+    freq="1d",
+    tz="Asia/Shanghai",
+    record_positions=True,       # 大标的池可设 False 省内存
+)
+```
+
+### 实现 A：向量化目标权重 (`cqe.backtest.weights`)
 - 权重语义：`NaN` = Hold 不调仓，`0.0` = 主动清仓，正数 = 目标占比（默认 `normalize=False`，超仓即抛 `ValueError`）。
 
 ```python
-cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open", freq="1d", tz="Asia/Shanghai")
-# 也支持 BacktestConfig.from_dict(yaml_dict)；非 A 股可设 enable_t1=False, lot_size=1；大池可设 record_positions=False
-weights = cqe.top_k_weights(score, k=10, rebalance_every=5, ascending=False)
-# 离散信号转权重：weights = cqe.signals_to_weights(sig, max_positions=20)
-bt_res = cqe.backtest_weights(weights, panel, config=cfg)  # 超仓自动缩放传 normalize=True
+weights = cqe.backtest.top_k_weights(score, k=10, rebalance_every=5, ascending=False)
+# 离散信号转权重：weights = cqe.backtest.signals_to_weights(sig, max_positions=20)
+bt = cqe.backtest.weights(weights, panel, config=cfg)  # 超仓自动缩放传 normalize=True
 ```
 
-### 路线 B：事件循环策略回测 (`backtest_strategy`)
+### 实现 B：事件循环策略 (`cqe.backtest.strategy`)
 - 账户只读状态：`ctx.cash`、`ctx.portfolio_value`、`ctx.positions`、`ctx.available_positions`、`ctx.avg_costs`、`ctx.position(sym)`、`ctx.available_position(sym)`。
-- 宽标的池优先用 `ctx.order_target_weights(weights_1d)` 向量化下单（零 Python 逐股循环）；精细单股逻辑用 `buy`/`sell`/`order_target_amount`/`order_target_value`/`order_target_percent`（同 Bar 目标权重之和 `> 1.0` 同样抛 `ValueError`）。
+- 宽标的池优先用 `ctx.order_target_weights(weights_1d)` 向量化下单；精细单股逻辑用 `buy`/`sell`/`order_target_amount`/`order_target_value`/`order_target_percent`（同 Bar 目标权重之和 `> 1.0` 同样抛 `ValueError`）。
 
 ```python
 def on_bar(ctx: cqe.BarContext) -> None:
@@ -140,30 +211,26 @@ def on_bar(ctx: cqe.BarContext) -> None:
         w[top] = 1.0 / top.size
     ctx.order_target_weights(w)
 
-bt_res = cqe.backtest_strategy(on_bar, panel, config=cfg)
+bt = cqe.backtest.strategy(on_bar, panel, config=cfg)
 ```
 
----
-
-## 4. 绩效归因与双受众报表
-
+### 归因与导出 (`BacktestRun`)
 ```python
-metrics = cqe.analyze_backtest(bt_res)  # 自动继承 BacktestConfig 中的 freq 与 tz
-# 程序化解析：metrics.to_dict()（基准归因在 metrics.benchmark_metrics / to_dict()["benchmark"]）
+# 取数：bt.result（BacktestResult：trades / equity_frame / positions）
+# 归因：bt.metrics（按默认 MetricsConfig 惰性计算），或自定义重算：
+metrics = bt.analyze(config=eng_cfg.metrics)  # 含 round_trips / benchmark_metrics / is_oos_summary
 
-# Agent / CLI 直接阅读
-print(cqe.backtest_to_markdown(bt_res, metrics, title="20D Momentum Top-10"))
-print(cqe.signal_to_markdown(sig_res, title="20D Momentum Factor"))
-
-# 人类审阅：零外部 CDN 单文件离线 HTML（内联 SVG 净值/回撤曲线 + 月度收益热力图）
-cqe.backtest_to_html(bt_res, metrics, path="reports/bt.html", title="20D Momentum Top-10")
-cqe.signal_to_html(sig_res, path="reports/sig.html", title="20D Momentum Factor")
+# 报表与一键归档（自动带入 bt.result + bt.metrics，无需手传两个对象）
+print(bt.to_markdown(config=eng_cfg.report, title="20D Momentum Top-10"))
+bt.to_json(path="reports/bt.json")
+bt.to_html(config=eng_cfg.report, path="reports/bt.html")
+bt.export("artifacts/bt", config=eng_cfg.report, data_format="parquet")
 ```
 
 ---
 
 ## 5. 核心物理不变量与避坑红线
-1. **原始价交割 + 除权自动调整 vs 快捷模式**：传入 `adj_factors` 或 `adj_from_pre_close=True` 时 `has_adj=True`，资金交割与盯市用 `open`/`close`/`ffill_close`、除权日自动扩股调均价并归一化 FIFO、指标/信号用 `adj_*`；两者均省略（如直接传后复权行情快速研究）时走快捷模式，`has_adj=False` 零拷贝共享 `close` 且不触发除权扩股。
+1. **原始价交割 + 除权自动调整 vs 快捷模式**：传入 `adj_factors` 或 `adj_from_pre_close=True` 时 `has_adj=True`，资金交割与盯市用 `open`/`close`/`ffill_close`、除权日自动扩股调均价并归一化 FIFO、指标/信号用 `adj_*`；两者均省略时走快捷模式，`has_adj=False` 零拷贝共享 `close` 且不触发除权扩股。
 2. **防未来默认 `open` 撮合**：`t` 步信号/挂单默认在 `t+1` 开盘成交，执行期估值回退 `ffill_close[t-1]` 绝不偷看 `close[t]`。
 3. **A 股自然日 T+1**：按 `tz` 时区自然日切换解冻可卖持仓，日内分钟线同日买入不可同日卖出。
 4. **先卖后买 & 整手零股**：同 Bar 先执行全部卖出释放现金，再按 `sym_idx` 升序买入；清仓全部可用持仓允许整笔卖清不足一手零股。

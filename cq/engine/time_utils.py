@@ -118,6 +118,27 @@ def validate_tz(tz: str) -> None:
         raise ValueError(f"无效的 IANA 时区名称 '{tz}': {exc}") from exc
 
 
+def ts_array_to_iso_series(
+    ts_arr: np.ndarray,
+    *,
+    tz: str = "UTC",
+    fmt: str = "%Y-%m-%d %H:%M:%S",
+    name: str = "datetime",
+) -> pl.Series:
+    """
+    将 UTC 0 毫秒时间戳数组单趟向量化格式化为指定 IANA 时区的可读字符串 Series。
+    空数组返回空 pl.String Series；非法时区立即 Fail-Fast 抛 ValueError。
+    """
+    validate_tz(tz)
+    arr = np.asarray(ts_arr, dtype=np.int64)
+    if arr.size == 0:
+        return pl.Series(name, [], dtype=pl.String)
+    s = pl.Series(name, arr, dtype=pl.Int64).cast(pl.Datetime("ms", time_zone="UTC"))
+    if tz.upper() != "UTC":
+        s = s.dt.convert_time_zone(tz)
+    return s.dt.strftime(fmt)
+
+
 def timestamps_to_day_keys(ts_ms: np.ndarray, tz: str = "UTC") -> np.ndarray:
     """
     将 UTC 0 毫秒时间戳数组转为指定 IANA 时区下的自然日整数键（序数天）。

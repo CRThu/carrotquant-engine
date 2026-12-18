@@ -8,7 +8,7 @@
    100% 一致的撮合与会计口径。
 """
 
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 from cq.engine.context import _BaseStepContext
@@ -20,6 +20,7 @@ from cq.engine.kernel import (
     BacktestConfig,
     BacktestResult,
     apply_corporate_action_jit,
+    compute_bar_breadth_jit,
     execute_bar_orders_jit,
     mark_to_market_jit,
     resolve_backtest_config,
@@ -268,18 +269,6 @@ def backtest_strategy(
     panel: Panel,
     *,
     config: Optional[BacktestConfig] = None,
-    initial_cash: Optional[float] = None,
-    matching_mode: Optional[Literal["open", "close"]] = None,
-    commission_rate: Optional[float] = None,
-    min_commission: Optional[float] = None,
-    stamp_duty_rate: Optional[float] = None,
-    slippage: Optional[float] = None,
-    lot_size: Optional[int] = None,
-    max_volume_ratio: Optional[float] = None,
-    enable_t1: Optional[bool] = None,
-    freq: Optional[str] = None,
-    tz: Optional[str] = None,
-    record_positions: Optional[bool] = None,
 ) -> BacktestResult:
     """
     事件循环策略回测（复用统一 Numba 撮合内核与 BacktestConfig）。
@@ -287,30 +276,13 @@ def backtest_strategy(
     Args:
         on_bar: 逐 Bar 回调函数 `on_bar(ctx: BarContext) -> None`。
         panel: 统一行情数据面板。
-        config: 可选 `BacktestConfig` 配置对象（默认值定义于 `BacktestConfig`，
-            与 `backtest_weights` 完全一致；同时传入扁平关键字参数时将覆盖对应项）。
+        config: 可选 `BacktestConfig` 配置对象（缺省使用 `BacktestConfig()` 默认值，
+            与 `backtest_weights` 完全一致）。
     """
     if not callable(on_bar):
         raise TypeError(f"on_bar 必须为可调用对象，实际为 {type(on_bar).__name__}。")
 
-    cfg = resolve_backtest_config(
-        panel=panel,
-        config=config,
-        overrides={
-            "initial_cash": initial_cash,
-            "matching_mode": matching_mode,
-            "commission_rate": commission_rate,
-            "min_commission": min_commission,
-            "stamp_duty_rate": stamp_duty_rate,
-            "slippage": slippage,
-            "lot_size": lot_size,
-            "max_volume_ratio": max_volume_ratio,
-            "enable_t1": enable_t1,
-            "freq": freq,
-            "tz": tz,
-            "record_positions": record_positions,
-        },
-    )
+    cfg = resolve_backtest_config(panel=panel, config=config)
 
     n_steps, n_symbols = panel.shape
     cash = float(cfg.initial_cash)
@@ -321,6 +293,9 @@ def backtest_strategy(
     equity_curve = np.empty(n_steps, dtype=np.float64)
     cash_curve = np.empty(n_steps, dtype=np.float64)
     turnover = np.zeros(n_steps, dtype=np.float64)
+    holding_counts = np.zeros(n_steps, dtype=np.int32)
+    top5_weight = np.zeros(n_steps, dtype=np.float64)
+    exec_counts = np.zeros(4, dtype=np.int64)
     pos_history = (
         np.empty((n_steps, n_symbols), dtype=np.float64) if cfg.record_positions else None
     )
@@ -361,6 +336,7 @@ def backtest_strategy(
             f_shares,
             f_prices,
             f_fees,
+            bar_exec_counts,
         ) = execute_bar_orders_jit(
             cash,
             positions,
@@ -385,6 +361,7 @@ def backtest_strategy(
         )
         total_fees += bar_fees
         turnover[t] = bar_to
+        exec_counts[:] += bar_exec_counts
         if f_syms.size > 0:
             step_chunks.append(np.full(f_syms.size, t, dtype=np.int64))
             sym_chunks.append(f_syms)
@@ -397,6 +374,9 @@ def backtest_strategy(
         eq = mark_to_market_jit(cash, positions, avg_costs, panel.ffill_close[t])
         equity_curve[t] = eq
         cash_curve[t] = cash
+        h_cnt, t5_w = compute_bar_breadth_jit(positions, avg_costs, panel.ffill_close[t], eq)
+        holding_counts[t] = h_cnt
+        top5_weight[t] = t5_w
         if pos_history is not None:
             pos_history[t] = positions
         return eq
@@ -471,6 +451,14 @@ def backtest_strategy(
         positions_history=pos_history,
         benchmark=panel.benchmark,
         config=cfg.to_dict(route="strategy"),
+        holding_counts=holding_counts,
+        top5_weight=top5_weight,
+        execution_stats={
+            "blocked_untradable": int(exec_counts[0]),
+            "clipped_lot_size": int(exec_counts[1]),
+            "clipped_cash": int(exec_counts[2]),
+            "clipped_volume": int(exec_counts[3]),
+        },
         _trade_steps=t_steps,
         _trade_sym_idx=t_syms,
         _trade_side=t_sides,
@@ -478,4 +466,7 @@ def backtest_strategy(
         _trade_price=t_prices,
         _trade_fee=t_fees,
         _trade_adj_factor=t_adj_factors,
+        _adj_high=panel.adj_high,
+        _adj_close=panel.adj_close,
+        _ffill_close=panel.ffill_close,
     )

@@ -9,15 +9,19 @@ import pytest
 
 from cq.engine import (
     EventTable,
+    FactorResult,
     FieldTable,
     LookaheadBiasError,
     Panel,
+    ReportConfig,
     SignalContext,
-    SignalResult,
-    analyze_signal,
+    TriggerResult,
     check_lookahead,
+    factor,
     generate_signal,
+    trigger,
 )
+from cq.engine.time_utils import parse_date_to_ms
 
 
 def _make_panel(
@@ -355,47 +359,41 @@ class TestGenerateSignal:
 
 
 # =====================================================================
-# 3. analyze_signal 连续因子评估测试
+# 3. analyze_factor 连续横截面因子评估测试
 # =====================================================================
 
 
-class TestAnalyzeSignalContinuous:
+class TestAnalyzeFactor:
     def test_perfect_oracle_factor_metrics(self):
         panel = _make_panel(n_steps=35, n_symbols=10, seed=7)
         # 构造完美预测 t+1 -> t+2 开盘收益的连续因子（h=1 应得 IC=1, RankIC=1, Mono=1）
         sig = np.full(panel.shape, np.nan, dtype=np.float64)
         sig[:-2] = panel.adj_open[2:] / panel.adj_open[1:-1] - 1.0
 
-        res = analyze_signal(
-            sig, panel, mode="continuous", horizons=(1, 5), quantiles=5, entry="open"
-        )
-        assert isinstance(res, SignalResult)
-        assert res.mode == "continuous"
+        run = factor.run(sig, panel, horizons=(1, 5), quantiles=5, entry="open")
+        res = run.result
+        assert isinstance(res, FactorResult)
+        assert not hasattr(res, "triggers")
         assert res.horizons == (1, 5)
-        assert res.ic_summary is not None
         ic1 = res.ic_summary[1]
         assert ic1["n_obs"] == 33.0
         assert ic1["ic_mean"] == pytest.approx(1.0, abs=1e-12)
         assert ic1["rank_ic_mean"] == pytest.approx(1.0, abs=1e-12)
         assert ic1["ic_win_rate"] == pytest.approx(1.0)
         assert ic1["rank_ic_win_rate"] == pytest.approx(1.0)
-        assert res.quantile_monotonicity is not None
         assert res.quantile_monotonicity[1] == pytest.approx(1.0, abs=1e-12)
-        assert res.long_short_summary is not None
         assert res.long_short_summary[1]["mean"] > 0.0
         assert res.long_short_summary[1]["sharpe"] > 0.0
-        assert res.quantile_cum_returns is not None
         assert res.quantile_cum_returns.shape == (35, 5)
         assert res.quantile_cum_returns[-1, -1] > res.quantile_cum_returns[-1, 0]
-        assert res.long_short_cum_returns is not None
         assert res.long_short_cum_returns[-1] > 1.0
 
         # JSON 序列化严格禁 NaN/Inf，Markdown 输出完整
         d = res.to_dict()
         serialized = json.dumps(d, allow_nan=False)
-        assert '"mode": "continuous"' in serialized
-        md = res.to_markdown()
-        assert "## Signal Analysis (continuous)" in md
+        assert '"quantiles": 5' in serialized
+        md = run.to_markdown()
+        assert "## Factor Analysis Report" in md
         assert "| Horizon |" in md
 
     def test_entry_open_vs_close_and_adj_prices(self):
@@ -421,21 +419,21 @@ class TestAnalyzeSignalContinuous:
                 [14.0, 13.0, 12.0, 11.0],
             ]
         )
-        # 原始价在 t=2 人为腰斩模拟拆股，验证 analyze_signal 严格使用 adj 价而非 raw 价
-        factor = np.tile(np.array([[1.0], [1.0], [2.0], [2.0], [2.0]]), (1, 4))
+        # 原始价在 t=2 人为腰斩模拟拆股，验证 factor.run 严格使用 adj 价而非 raw 价
+        adj_f = np.tile(np.array([[1.0], [1.0], [2.0], [2.0], [2.0]]), (1, 4))
         panel = Panel(
             dates=dates,
             symbols=symbols,
-            open=adj_open / factor,
-            high=np.maximum(adj_open, adj_close) / factor,
-            low=np.minimum(adj_open, adj_close) / factor,
-            close=adj_close / factor,
-            adj_factors=factor,
+            open=adj_open / adj_f,
+            high=np.maximum(adj_open, adj_close) / adj_f,
+            low=np.minimum(adj_open, adj_close) / adj_f,
+            close=adj_close / adj_f,
+            adj_factors=adj_f,
         )
         sig = np.tile(np.array([1.0, 2.0, 3.0, 4.0]), (5, 1))
 
-        res_open = analyze_signal(sig, panel, horizons=(1,), quantiles=2, entry="open")
-        res_close = analyze_signal(sig, panel, horizons=(1,), quantiles=2, entry="close")
+        res_open = factor.run(sig, panel, horizons=(1,), quantiles=2, entry="open").result
+        res_close = factor.run(sig, panel, horizons=(1,), quantiles=2, entry="close").result
 
         assert res_open.ic_series[1][0] == pytest.approx(1.0, abs=1e-12)
         assert res_close.ic_series[1][0] == pytest.approx(-1.0, abs=1e-12)
@@ -470,15 +468,15 @@ class TestAnalyzeSignalContinuous:
         sig = np.tile(np.array([1.0, 2.0, 3.0, 4.0]), (4, 1))
 
         # 过滤不可买后，仅剩 a/b/c，其收益 [0.3, 0.2, 0.1] 与信号 [1, 2, 3] 严格负相关 (-1.0)
-        res_filtered = analyze_signal(
+        res_filtered = factor.run(
             sig, panel, horizons=(1,), quantiles=2, entry="open", respect_tradable=True
-        )
+        ).result
         assert res_filtered.ic_series[1][0] == pytest.approx(-1.0, abs=1e-12)
 
         # 关闭过滤时，d 的 +100% 拉正相关性
-        res_raw = analyze_signal(
+        res_raw = factor.run(
             sig, panel, horizons=(1,), quantiles=2, entry="open", respect_tradable=False
-        )
+        ).result
         assert res_raw.ic_series[1][0] > 0.5
 
     def test_tie_ranks_turnover_and_degenerate_cases(self):
@@ -500,7 +498,7 @@ class TestAnalyzeSignalContinuous:
                 [1.0, 2.0, 3.0, 4.0],
             ]
         )
-        res = analyze_signal(sig, panel, horizons=(1, 10), quantiles=2, entry="close")
+        res = factor.run(sig, panel, horizons=(1, 10), quantiles=2, entry="close").result
         assert np.isnan(res.ic_series[1][4])
         # h=10 >= T=6 -> 无有效截面
         assert res.ic_summary[10]["n_obs"] == 0.0
@@ -529,9 +527,9 @@ class TestAnalyzeSignalContinuous:
 
         # 5 个标的中 4 个并列 0.0 -> 5 分桶必然出现空桶并触发诊断告警
         sig_ties = np.tile(np.array([0.0, 0.0, 0.0, 0.0, 2.0]), (5, 1))
-        res_ties = analyze_signal(
-            sig_ties, panel, mode="continuous", horizons=(3, 1), quantiles=5, entry="close"
-        )
+        res_ties = factor.run(
+            sig_ties, panel, horizons=(3, 1), quantiles=5, entry="close"
+        ).result
         assert res_ties.horizons == (1, 3)
         assert any("空分组桶" in w for w in res_ties.warnings)
         # h=3 仅有 t=0,1 两步，其中 t=1 全平零方差 -> 仅 1 期有效 IC
@@ -541,20 +539,28 @@ class TestAnalyzeSignalContinuous:
 
         # 严格单调排名下 Top(e) - Bottom(a) = -3.5 < -1.0 -> 净值归零不翻正
         sig_ls = np.tile(np.array([1.0, 2.0, 3.0, 4.0, 5.0]), (5, 1))
-        res_ls = analyze_signal(
-            sig_ls, panel, mode="continuous", horizons=(1,), quantiles=5, entry="close"
-        )
+        res_ls = factor.run(
+            sig_ls, panel, horizons=(1,), quantiles=5, entry="close"
+        ).result
         assert np.all(res_ls.long_short_cum_returns >= 0.0)
         assert res_ls.long_short_cum_returns[-1] == 0.0
 
+    def test_ternary_score_evaluated_as_factor_without_auto_misrouting(self):
+        # 显式拆分为 analyze_factor 后，{-1, 0, 1} 三档打分因子不会被误判为离散触发
+        panel = _make_panel(n_steps=10, n_symbols=6, seed=11)
+        ternary = np.tile(np.array([-1.0, -1.0, 0.0, 0.0, 1.0, 1.0]), (10, 1))
+        res = factor.run(ternary, panel, horizons=(1,), quantiles=3, entry="close").result
+        assert isinstance(res, FactorResult)
+        assert res.ic_summary[1]["n_obs"] == 9.0
+
 
 # =====================================================================
-# 4. analyze_signal 离散触发评估测试
+# 4. analyze_triggers 离散事件触发评估测试
 # =====================================================================
 
 
-class TestAnalyzeSignalDiscrete:
-    def test_auto_mode_discrete_long_short_mae_mfe(self):
+class TestAnalyzeTriggers:
+    def test_trigger_long_short_mae_mfe(self):
         dates = np.arange(5, dtype=np.int64) * 86_400_000
         symbols = ["s0", "s1"]
         # s0: t=1 open=10, t=1..2 high=12, low=9, t=3 open=11 -> h=2 Long ret=+0.10, MFE=+0.20, MAE=-0.10
@@ -599,8 +605,10 @@ class TestAnalyzeSignalDiscrete:
         sig[0, 0] = 1.0   # Long s0
         sig[0, 1] = -1.0  # Short s1
 
-        res = analyze_signal(sig, panel, mode="auto", horizons=(2,), entry="open")
-        assert res.mode == "discrete"
+        run = trigger.run(sig, panel, horizons=(2,), entry="open")
+        res = run.result
+        assert isinstance(res, TriggerResult)
+        assert not hasattr(res, "ic_summary")
         assert res.total_triggers == 2
         assert res.total_long == 1
         assert res.total_short == 1
@@ -619,8 +627,8 @@ class TestAnalyzeSignalDiscrete:
         d = res.to_dict()
         assert d["horizon_stats"]["2"]["profit_factor"] is None
         json.dumps(d, allow_nan=False)
-        md = res.to_markdown()
-        assert "## Signal Analysis (discrete)" in md
+        md = run.to_markdown()
+        assert "## Trigger Signal Report" in md
         assert "| inf |" in md
 
     def test_discrete_asymmetric_tradable_and_zero_triggers(self):
@@ -654,13 +662,14 @@ class TestAnalyzeSignalDiscrete:
         sig[0, 1] = -1.0
         sig[3, 0] = 1.0  # 末步无 t+1 开盘
 
-        res_filtered = analyze_signal(sig, panel, horizons=(1,), entry="open", respect_tradable=True)
+        res_filtered = trigger.run(sig, panel, horizons=(1,), entry="open", respect_tradable=True).result
         assert res_filtered.total_triggers == 0
+        assert res_filtered.triggers.height == 0
         assert res_filtered.horizon_stats[1]["n_triggers"] == 0.0
         assert any("无有效离散触发信号" in w for w in res_filtered.warnings)
 
         # 关闭过滤时，t=0 两条触发均有效，末步 t=3 仍被正确排除
-        res_unfiltered = analyze_signal(sig, panel, horizons=(1,), entry="open", respect_tradable=False)
+        res_unfiltered = trigger.run(sig, panel, horizons=(1,), entry="open", respect_tradable=False).result
         assert res_unfiltered.total_triggers == 2
         assert res_unfiltered.horizon_stats[1]["mean_return"] == pytest.approx(0.20, abs=1e-12)
 
@@ -678,8 +687,8 @@ class TestAnalyzeSignalDiscrete:
         panel = Panel(dates=dates, symbols=symbols, open=prices, high=prices, low=prices, close=prices)
         sig = np.array([[True, True], [False, False], [False, False], [False, False]])
 
-        res = analyze_signal(sig, panel, mode="auto", horizons=(1,), entry="close")
-        assert res.mode == "discrete"
+        res = trigger.run(sig, panel, horizons=(1,), entry="close").result
+        assert isinstance(res, TriggerResult)
         st = res.horizon_stats[1]
         assert st["win_rate"] == pytest.approx(0.5)
         assert st["profit_factor"] == pytest.approx(2.0, abs=1e-12)
@@ -717,14 +726,14 @@ class TestAnalyzeSignalDiscrete:
         # 仅做多 gap_up -> MAE 必须为 0.0（不能为 +0.10），MFE=+0.20
         sig_up = np.zeros((4, 3))
         sig_up[0, 0] = 1.0
-        res_up = analyze_signal(sig_up, panel, horizons=(1,), entry="close")
+        res_up = trigger.run(sig_up, panel, horizons=(1,), entry="close").result
         assert res_up.horizon_stats[1]["avg_mae"] == pytest.approx(0.0, abs=1e-12)
         assert res_up.horizon_stats[1]["avg_mfe"] == pytest.approx(0.20, abs=1e-12)
 
         # 仅做多 gap_down -> MFE 必须为 0.0（不能为 -0.10），MAE=-0.20，全亏 profit_factor=0.0
         sig_dn = np.zeros((4, 3))
         sig_dn[0, 1] = 1.0
-        res_dn = analyze_signal(sig_dn, panel, horizons=(1,), entry="close")
+        res_dn = trigger.run(sig_dn, panel, horizons=(1,), entry="close").result
         assert res_dn.horizon_stats[1]["avg_mfe"] == pytest.approx(0.0, abs=1e-12)
         assert res_dn.horizon_stats[1]["avg_mae"] == pytest.approx(-0.20, abs=1e-12)
         assert res_dn.horizon_stats[1]["profit_factor"] == pytest.approx(0.0, abs=1e-12)
@@ -732,36 +741,40 @@ class TestAnalyzeSignalDiscrete:
         # 全平（收益为 0）-> profit_factor 为 NaN，Markdown 渲染 N/A
         sig_flat = np.zeros((4, 3))
         sig_flat[0, 2] = 1.0
-        res_flat = analyze_signal(sig_flat, panel, horizons=(1,), entry="close")
-        assert np.isnan(res_flat.horizon_stats[1]["profit_factor"])
-        assert "| N/A |" in res_flat.to_markdown()
+        run_flat = trigger.run(sig_flat, panel, horizons=(1,), entry="close")
+        assert np.isnan(run_flat.result.horizon_stats[1]["profit_factor"])
+        assert "| N/A |" in run_flat.to_markdown()
 
-    def test_analyze_signal_validation_errors(self):
+    def test_analyze_factor_and_triggers_validation_errors(self):
         panel = _make_panel(n_steps=6, n_symbols=3)
         ok_sig = np.ones(panel.shape)
 
+        with pytest.raises(TypeError, match="Panel"):
+            factor.run(ok_sig, "bad_panel")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Panel"):
+            trigger.run(ok_sig, "bad_panel")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="形状必须与"):
-            analyze_signal(np.ones((6, 2)), panel)
+            factor.run(np.ones((6, 2)), panel)
+        with pytest.raises(ValueError, match="形状必须与"):
+            trigger.run(np.ones((6, 2)), panel)
         with pytest.raises(TypeError, match="实数或布尔类型"):
-            analyze_signal(np.full(panel.shape, "x"), panel)
+            factor.run(np.full(panel.shape, "x"), panel)
         with pytest.raises(TypeError, match="实数或布尔类型"):
-            analyze_signal(np.ones(panel.shape, dtype=np.complex128), panel)
-        with pytest.raises(ValueError, match="mode"):
-            analyze_signal(ok_sig, panel, mode="invalid")  # type: ignore[arg-type]
+            trigger.run(np.ones(panel.shape, dtype=np.complex128), panel)
         with pytest.raises(ValueError, match="entry"):
-            analyze_signal(ok_sig, panel, entry="mid")  # type: ignore[arg-type]
+            factor.run(ok_sig, panel, entry="mid")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="entry"):
+            trigger.run(ok_sig, panel, entry="mid")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="quantiles"):
-            analyze_signal(ok_sig, panel, quantiles=1)
+            factor.run(ok_sig, panel, quantiles=1)
         with pytest.raises(ValueError, match="annualization_factor"):
-            analyze_signal(ok_sig, panel, annualization_factor=0.0)
+            factor.run(ok_sig, panel, annualization_factor=0.0)
         with pytest.raises(ValueError, match="horizons 不能为空"):
-            analyze_signal(ok_sig, panel, horizons=())
+            factor.run(ok_sig, panel, horizons=())
         with pytest.raises(ValueError, match="正整数"):
-            analyze_signal(ok_sig, panel, horizons=(0,))
-        with pytest.raises(ValueError, match="不包含任何有限值"):
-            analyze_signal(np.full(panel.shape, np.nan), panel, mode="auto")
+            trigger.run(ok_sig, panel, horizons=(0,))
         with pytest.raises(ValueError, match="-1、0、1"):
-            analyze_signal(np.full(panel.shape, 2.5), panel, mode="discrete")
+            trigger.run(np.full(panel.shape, 2.5), panel)
 
 
 class TestLookaheadPeriodicAndSignalEdgeFixes:
@@ -788,7 +801,7 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
         sig[0] = np.arange(10, dtype=np.float64)  # 正常有顶桶
         sig[1] = np.array([0.0] + [10.0] * 9)  # 9 只并列最大，顶桶为空
         sig[2:] = np.arange(10, dtype=np.float64)  # 与 step 0 相同但跳过 step 1，不跨空桶误算
-        res = analyze_signal(sig, panel, mode="continuous", horizons=(1,), quantiles=5)
+        res = factor.run(sig, panel, horizons=(1,), quantiles=5).result
         assert res.top_quantile_turnover == pytest.approx(0.0)
 
     def test_continuous_non_degenerate_icir_tstat_and_explicit_freq(self):
@@ -799,8 +812,8 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
         fwd1[:-1] = panel.adj_close[1:] / panel.adj_close[:-1] - 1.0
         sig = fwd1 + rng.normal(0.0, 0.02, size=panel.shape)
 
-        res_d = analyze_signal(sig, panel, mode="continuous", horizons=(1, 2), quantiles=4, freq="1d")
-        res_w = analyze_signal(sig, panel, mode="continuous", horizons=(1, 2), quantiles=4, freq="1w")
+        res_d = factor.run(sig, panel, horizons=(1, 2), quantiles=4, freq="1d").result
+        res_w = factor.run(sig, panel, horizons=(1, 2), quantiles=4, freq="1w").result
         assert np.isfinite(res_d.ic_summary[1]["icir"])
         assert np.isfinite(res_d.ic_summary[1]["ic_t_stat"])
         # 周频夏普与日频夏普之比应精确等于 sqrt(52 / 252)
@@ -808,3 +821,117 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
         s_w = res_w.long_short_summary[2]["sharpe"]
         assert np.isfinite(s_d) and np.isfinite(s_w)
         assert s_w / s_d == pytest.approx(np.sqrt(52.0 / 252.0), rel=1e-12)
+
+    def test_continuous_top_excess_ls_mdd_and_series_frame(self):
+        panel = _make_panel(n_steps=30, n_symbols=6, seed=19)
+        sig = np.full(panel.shape, np.nan)
+        sig[2:] = panel.adj_close[2:] / panel.adj_close[:-2] - 1.0
+        res = factor.run(sig, panel, horizons=(1, 5), quantiles=3, tz="Asia/Shanghai").result
+
+        assert 1 in res.top_excess_summary and 5 in res.top_excess_summary
+        assert np.isfinite(res.top_excess_summary[1]["mean"])
+        assert np.isfinite(res.top_excess_summary[1]["win_rate"])
+        assert res.top_excess_cum_returns.size == 30
+        assert res.long_short_summary[1]["max_drawdown"] <= 0.0
+
+        sf = res.series_frame
+        assert sf.height == 30
+        assert "datetime" in sf.columns and "ic_1" in sf.columns and "top_excess_cum_return" in sf.columns
+        json.dumps(res.to_dict(), allow_nan=False)
+
+    def test_discrete_time_weighted_peak_horizon_triggers_and_heatmap(self):
+        # 构造跨两个自然月（2024-01 与 2024-02）的离散信号，验证月度时间等权 != 样本等权
+        # 1 月 4 次触发收益均为 +10%，2 月 1 次触发收益为 -10%：
+        # 样本等权均值 = (4*0.10 - 0.10)/5 = +6%，月度时间等权均值 = (0.10 + (-0.10))/2 = 0%
+        dates = np.array(
+            [
+                parse_date_to_ms("2024-01-02"),
+                parse_date_to_ms("2024-01-03"),
+                parse_date_to_ms("2024-01-04"),
+                parse_date_to_ms("2024-01-05"),
+                parse_date_to_ms("2024-01-08"),
+                parse_date_to_ms("2024-01-09"),
+                parse_date_to_ms("2024-02-01"),
+                parse_date_to_ms("2024-02-02"),
+                parse_date_to_ms("2024-02-05"),
+            ],
+            dtype=np.int64,
+        )
+        # close 模式下 h=1 收益 = close[t+1]/close[t] - 1
+        close = np.array(
+            [
+                [10.0],
+                [11.0],
+                [12.1],
+                [13.31],
+                [14.641],
+                [14.641],
+                [10.0],
+                [9.0],
+                [9.0],
+            ],
+            dtype=np.float64,
+        )
+        panel = Panel(dates=dates, symbols=["A"], open=close, high=close, low=close, close=close)
+        sig = np.zeros((9, 1), dtype=np.float64)
+        sig[[0, 1, 2, 3, 6], 0] = 1.0
+
+        run = trigger.run(sig, panel, horizons=(1, 2), entry="close", tz="UTC")
+        res = run.result
+        st1 = res.horizon_stats[1]
+        assert st1["mean_return"] == pytest.approx(0.06, abs=1e-12)
+        assert st1["time_weighted_mean_return"] == pytest.approx(0.0, abs=1e-12)
+        assert st1["time_weighted_win_rate"] == pytest.approx(0.5, abs=1e-12)
+        assert st1["n_active_months"] == 2.0
+        assert st1["payoff_ratio"] == pytest.approx(1.0, abs=1e-12)
+        assert st1["long_mean_return"] == pytest.approx(0.06, abs=1e-12)
+        assert np.isnan(st1["short_mean_return"])
+        assert res.peak_horizon in (1, 2)
+
+        # triggers 与 series_frame 契约校验
+        tr = res.triggers
+        assert tr.height == 5
+        assert tr.columns == [
+            "step",
+            "timestamp",
+            "datetime",
+            "symbol",
+            "direction",
+            "entry_price",
+            "ret_1",
+            "mae_1",
+            "mfe_1",
+            "ret_2",
+            "mae_2",
+            "mfe_2",
+        ]
+        assert res.series_frame.height == 9
+        assert "trigger_count" in res.series_frame.columns
+
+        # 离散信号 HTML 含月度收益热力图（关闭开关时不渲染）
+        html = run.to_html()
+        assert "离散信号月度收益热力图" in html
+        assert "heatmap" in html
+
+        html_no_hm = run.to_html(config=ReportConfig(trigger_periods=False))
+        assert "离散信号月度收益热力图" not in html_no_hm
+        assert "触发频率时序分布" not in html_no_hm
+        json.dumps(res.to_dict(), allow_nan=False)
+
+    def test_continuous_long_short_step0_drawdown(self):
+        # P1-2: 首步多空收益即亏损 -20% 时，long_short_summary[1]["max_drawdown"] 必须反映 -0.20 而非 0.0
+        dates = np.arange(4, dtype=np.int64) * 86_400_000 + 1_704_067_200_000
+        # close 模式下 h=1：step 0 -> step 1，s0(低因子)涨 20%，s1(高因子)持平 -> ls_ret[0] = -0.20
+        close = np.array(
+            [
+                [10.0, 10.0],
+                [12.0, 10.0],
+                [12.0, 10.0],
+                [12.0, 10.0],
+            ],
+            dtype=np.float64,
+        )
+        panel = Panel(dates=dates, symbols=["s0", "s1"], open=close, high=close, low=close, close=close)
+        sig = np.tile(np.array([1.0, 2.0]), (4, 1))
+        res = factor.run(sig, panel, horizons=(1,), quantiles=2, entry="close").result
+        assert res.long_short_summary[1]["max_drawdown"] == pytest.approx(-0.20, abs=1e-12)

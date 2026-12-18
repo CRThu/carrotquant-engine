@@ -70,19 +70,19 @@ def main() -> None:
         return out
 
     score = cqe.check_lookahead(mom_20d, panel, sample_steps=5)
-    sig_res = cqe.analyze_signal(score, panel, mode="continuous", horizons=(1, 5, 10, 20), quantiles=5)
-    print(sig_res.to_markdown())
+    fac = cqe.factor.run(score, panel, horizons=(1, 5, 10, 20), quantiles=5, tz="Asia/Shanghai")
+    print(fac.to_markdown(title="A-Share 20D Momentum Factor"))
 
     # 5. 目标权重回测 + 归因 + 离线 HTML 报表
-    weights = cqe.top_k_weights(score, k=20, rebalance_every=5)
-    bt_res = cqe.backtest_weights(weights, panel, initial_cash=1_000_000.0, matching_mode="open")
-    metrics = cqe.analyze_backtest(bt_res, tz="Asia/Shanghai")
-    print(cqe.backtest_to_markdown(bt_res, metrics, title="A-Share 20D Momentum Top-20"))
+    weights = cqe.backtest.top_k_weights(score, k=20, rebalance_every=5)
+    bt_cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open", tz="Asia/Shanghai")
+    bt = cqe.backtest.weights(weights, panel, config=bt_cfg)
+    print(bt.to_markdown(title="A-Share 20D Momentum Top-20"))
 
     out_dir = Path("reports")
     out_dir.mkdir(exist_ok=True)
-    cqe.backtest_to_html(bt_res, metrics, path=out_dir / "ashare_mom20_bt.html", title="A-Share 20D Momentum Top-20")
-    cqe.signal_to_html(sig_res, path=out_dir / "ashare_mom20_sig.html", title="A-Share 20D Momentum Factor")
+    bt.to_html(path=out_dir / "ashare_mom20_bt.html", title="A-Share 20D Momentum Top-20")
+    fac.to_html(path=out_dir / "ashare_mom20_factor.html", title="A-Share 20D Momentum Factor")
 
 
 if __name__ == "__main__":

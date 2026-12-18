@@ -2,13 +2,15 @@
 单元测试：时间工具模块 (test_time_utils.py)
 """
 
-import pytest
-from datetime import datetime, timezone
+from datetime import datetime
+import numpy as np
 import polars as pl
+import pytest
 
 from cq.engine.time_utils import (
     parse_date_to_ms,
     ts_to_iso_str,
+    ts_array_to_iso_series,
     extract_timestamps_series,
     resolve_annualization_factor,
 )
@@ -161,3 +163,25 @@ def test_extract_timestamps_series():
     df_invalid = pl.DataFrame({"value": [1.0, 2.0]})
     with pytest.raises(ValueError, match="数据源缺失必需的时间列"):
         extract_timestamps_series(df_invalid)
+
+
+def test_ts_array_to_iso_series():
+    """测试 ts_array_to_iso_series 向量化格式化（空数组、负时间戳、多时区、非法时区）"""
+    empty_s = ts_array_to_iso_series(np.empty(0, dtype=np.int64))
+    assert empty_s.dtype == pl.String and empty_s.len() == 0
+
+    arr = np.array([-86_400_000, 0, 1_704_067_200_000], dtype=np.int64)
+    s_utc = ts_array_to_iso_series(arr, tz="UTC")
+    assert s_utc.to_list() == [
+        "1969-12-31 00:00:00",
+        "1970-01-01 00:00:00",
+        "2024-01-01 00:00:00",
+    ]
+    s_sh = ts_array_to_iso_series(arr, tz="Asia/Shanghai", fmt="%Y-%m-%d %H:%M")
+    assert s_sh.to_list() == [
+        "1969-12-31 08:00",
+        "1970-01-01 08:00",
+        "2024-01-01 08:00",
+    ]
+    with pytest.raises(ValueError, match="时区"):
+        ts_array_to_iso_series(arr, tz="Bad/Timezone")
