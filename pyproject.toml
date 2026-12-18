@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "carrotquant-engine"
-version = "2.1.0"
+version = "2.2.0"
 description = "Lightweight, anti-lookahead quant signal discovery, dual-route Numba backtesting, and reporting engine"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -39,7 +39,7 @@ python_classes = ["Test*"]
 python_functions = ["test_*"]
 
 [tool.bumpversion]
-current_version = "2.1.0"
+current_version = "2.2.0"
 commit = true
 tag = true
 allow_dirty = true
