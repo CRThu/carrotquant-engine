@@ -189,8 +189,7 @@ class TestCheckLookahead:
             low=base.low,
             close=base.close,
             extra={"f": np.arange(30, dtype=np.float64).reshape(10, 3)},
-            events={"ev": ev_df},
-        )
+        ).add_event("ev", ev_df)
 
         # 利用未来事件总数作为全期特征 -> 截断后事件数变化，被拦截
         def leaky_event_fn(p: Panel) -> np.ndarray:
@@ -230,9 +229,7 @@ class TestGenerateSignal:
             volume=base.volume,
             amount=base.amount,
             extra={"macro": macro, "f2d": factor2d},
-            events={"lhb": ev_df},
-            fields={"ind": fld_df},
-        )
+        ).add_event("lhb", ev_df).add_field("ind", fld_df)
 
         def step_fn(ctx: SignalContext):
             t = ctx.step
@@ -265,14 +262,14 @@ class TestGenerateSignal:
             assert ctx["f2d", -1].shape == (3,)
             assert ctx["f2d"].shape == (t + 1, 3)
             assert ctx["f2d", -1, "s0"] == float(panel.extra["f2d"][t, 0])
-            assert ctx.event_history("lhb").n_steps == t + 1
-            assert ctx.field("ind").query(symbol="s1")["industry"].to_list() == ["科技"]
+            assert ctx.events["lhb"].n_steps == t + 1
+            assert ctx.fields["ind"].query(symbol="s1")["industry"].to_list() == ["科技"]
 
             if t == 2:
-                ev_all = ctx.event("lhb")
+                ev_all = ctx.events["lhb"].at(-1)
                 assert list(ev_all.keys()) == ["s0"]
-                assert ctx.event("lhb", "s0")[0]["score"] == 100.0
-                assert ctx.event("lhb", "s1") == []
+                assert ctx.events["lhb"].at_symbol(-1, "s0")[0]["score"] == 100.0
+                assert ctx.events["lhb"].at_symbol(-1, "s1") == []
                 ctx.emit("s0", 1.0)
             elif t == 5:
                 ctx.emit_all(np.array([0.0, 1.0, 0.0]))
@@ -344,11 +341,11 @@ class TestGenerateSignal:
         with pytest.raises(KeyError, match="不存在或未提供字段"):
             generate_signal(lambda ctx: ctx["nope"], panel)
         with pytest.raises(KeyError, match="events"):
-            generate_signal(lambda ctx: ctx.event("nope"), panel)
-        with pytest.raises(KeyError, match="events"):
-            generate_signal(lambda ctx: ctx.event_history("nope"), panel)
+            generate_signal(lambda ctx: ctx.events["nope"], panel)
         with pytest.raises(KeyError, match="fields"):
-            generate_signal(lambda ctx: ctx.field("nope"), panel)
+            generate_signal(lambda ctx: ctx.fields["nope"], panel)
+        with pytest.raises(KeyError, match="matrix"):
+            generate_signal(lambda ctx: ctx.matrix["nope"], panel)
 
         # 未绑定时间步直接调用 emit/emit_all
         orphan = SignalContext(panel)

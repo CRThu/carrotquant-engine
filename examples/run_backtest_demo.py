@@ -2,7 +2,7 @@
 CarrotQuant Engine 端到端研究闭环示例
 
 覆盖核心基本用法：
-1. 构建带 extra / events / fields 三模态的内存 Panel，并按板块回调推导涨跌停掩码；
+1. 构建带 extra / events / fields 的内存 Panel，并按板块回调推导涨跌停掩码；
 2. 路线一（连续因子）：动量因子 + check_lookahead 防未来自检 + cqe.factor.run；
 3. 路线二（离散触发）：带冷却期的突破信号 generate_signal + cqe.trigger.run；
 4. 路线三（双实现回测）：cqe.backtest.weights（top_k_weights）与 cqe.backtest.strategy（order_target_weights 批量下单）；
@@ -42,18 +42,20 @@ def build_demo_panel(n_steps: int = 120, n_symbols: int = 8, seed: int = 42) -> 
         "net_buy": [1.5e7, 2.2e7, -5.0e6],
     })
 
-    panel = cqe.Panel(
-        dates=dates,
-        symbols=symbols,
-        open=open_,
-        high=high,
-        low=low,
-        close=close,
-        volume=volume,
-        benchmark=benchmark,
-        extra={"pe": pe},
-        events={"lhb": events_df},
-        fields={"info": fields_df},
+    panel = (
+        cqe.Panel(
+            dates=dates,
+            symbols=symbols,
+            open=open_,
+            high=high,
+            low=low,
+            close=close,
+            volume=volume,
+            benchmark=benchmark,
+            extra={"pe": pe},
+        )
+        .add_event("lhb", events_df)
+        .add_field("info", fields_df)
     )
     # 按板块代码自动区分主板 10% / 双创 20% 推导一字涨跌停掩码
     can_buy, can_sell = cqe.infer_limit_masks(
@@ -87,7 +89,7 @@ def breakout_with_cooldown(ctx: cqe.SignalContext) -> np.ndarray:
 def main() -> None:
     panel = build_demo_panel()
 
-    # 0. 三模态统一取数与正/反查示意
+    # 0. 多源容器统一取数与正/反查示意
     tech_syms = panel.fields["info"].query(industry="科技")["symbol"].to_list()
     print(f"[Fields 反查] 科技行业标的: {tech_syms}")
     print(f"[Panel 索引] {tech_syms[0]} 末日收盘价: {panel['close', -1, tech_syms[0]]:.2f}\n")

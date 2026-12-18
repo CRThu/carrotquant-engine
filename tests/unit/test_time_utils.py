@@ -185,3 +185,43 @@ def test_ts_array_to_iso_series():
     ]
     with pytest.raises(ValueError, match="时区"):
         ts_array_to_iso_series(arr, tz="Bad/Timezone")
+
+
+def test_parse_offset_ms_and_shift_timestamps_ms():
+    """测试 parse_offset_ms 解析与 shift_timestamps_ms 固定毫秒平移"""
+    from datetime import timedelta
+    from cq.engine.time_utils import parse_offset_ms, shift_timestamps_ms
+
+    assert parse_offset_ms(None) == 0
+    assert parse_offset_ms(0) == 0
+    assert parse_offset_ms(1500) == 1500
+    assert parse_offset_ms("500ms") == 500
+    assert parse_offset_ms("30s") == 30_000
+    assert parse_offset_ms("-5m") == -300_000
+    assert parse_offset_ms("16h") == 57_600_000
+    assert parse_offset_ms(" 16h ") == 57_600_000
+    assert parse_offset_ms("-1.5h") == -5_400_000
+    assert parse_offset_ms("1d") == 86_400_000
+    assert parse_offset_ms(np.int64(250)) == 250
+    assert parse_offset_ms(timedelta(hours=3, minutes=30)) == 12_600_000
+
+    with pytest.raises(TypeError, match="布尔"):
+        parse_offset_ms(True)
+    with pytest.raises(TypeError, match="offset"):
+        parse_offset_ms(np.bool_(True))
+    with pytest.raises(ValueError, match="有限"):
+        parse_offset_ms(float("nan"))
+    with pytest.raises(ValueError, match="有限"):
+        parse_offset_ms(float("inf"))
+    with pytest.raises(ValueError, match="无法解析"):
+        parse_offset_ms("16w")
+    with pytest.raises(TypeError, match="offset"):
+        parse_offset_ms([1])
+
+    arr = np.array([1_704_067_200_000, 1_704_153_600_000], dtype=np.int64)
+    assert np.array_equal(shift_timestamps_ms(arr, 0), arr)
+    assert np.array_equal(shift_timestamps_ms(arr, "16h"), arr + 16 * 3_600_000)
+    assert np.array_equal(shift_timestamps_ms(arr, "-1m"), arr - 60_000)
+    assert np.array_equal(shift_timestamps_ms(np.empty(0, dtype=np.int64), "1h"), np.empty(0, dtype=np.int64))
+    with pytest.raises(TypeError, match="整型时间戳数组"):
+        shift_timestamps_ms(np.array([1.5, 2.5]), "1h")

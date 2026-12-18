@@ -11,21 +11,22 @@
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 
+from cq.engine.config import BacktestConfig
 from cq.engine.context import _BaseStepContext
 from cq.engine.kernel import (
     ORDER_DELTA,
     ORDER_TARGET_AMOUNT,
     ORDER_TARGET_PCT,
     ORDER_TARGET_VALUE,
-    BacktestConfig,
-    BacktestResult,
     apply_corporate_action_jit,
     compute_bar_breadth_jit,
     execute_bar_orders_jit,
     mark_to_market_jit,
     resolve_backtest_config,
 )
-from cq.engine.panel import Panel, _readonly_array_view, is_real_numeric_or_bool
+from cq.engine.panel import Panel
+from cq.engine.panel_ops import _readonly_array_view, is_real_numeric_or_bool
+from cq.engine.result import BacktestResult
 from cq.engine.time_utils import timestamps_to_day_keys
 
 
@@ -67,7 +68,7 @@ class BarContext(_BaseStepContext):
             self._batch_weights[idx] = np.nan
 
     def _advance(self, step: int, cash: float, portfolio_value: float) -> None:
-        self._step = step
+        self._set_step(step)
         self._cash = cash
         self._portfolio_value = portfolio_value
 

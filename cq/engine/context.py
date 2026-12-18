@@ -2,22 +2,72 @@
 共享只读步进上下文基类 (cq.engine.context)
 
 作为 `SignalContext`（信号状态机）与 `BarContext`（策略事件循环）的单一事实来源（SSOT），
-将所有行情、复权、量额、掩码与 extra 统一暴露为截至当前步 `[:step+1]` 的零拷贝只读视图，
-与 `Panel` 保持完全一致的 `(time, symbol)` 维度心智（`[-1]` 取当步，`[-20:]` 取窗口）。
+将所有行情、复权、量额、掩码、extra 与平行容器（matrix / events / fields）
+统一暴露为截至当前步 `[:step+1]` 的零拷贝只读视图，
+与 `Panel` 保持完全一致的字典下标与 `(time, symbol)` 维度心智（`[-1]` 取当步，`[-20:]` 取窗口）。
 """
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from collections.abc import Iterator, Mapping
+from typing import Any, Callable, Dict, Optional, Tuple, TypeVar, Union
 import numpy as np
 
-from cq.engine.panel import Panel, _readonly_array_view
+from cq.engine.matrix import Matrix
+from cq.engine.panel import Panel
+from cq.engine.panel_ops import _dispatch_getitem, _readonly_array_view
 from cq.engine.tables import EventTable, FieldTable
+
+_T = TypeVar("_T")
+
+
+class _StepContainerProxy(Mapping[str, _T]):
+    """轻量只读字典代理：按当前步实时返回截断/只读平行容器视图，支持完整 Mapping 协议"""
+
+    __slots__ = ("_source", "_transform", "_label", "_cache")
+
+    def __init__(
+        self,
+        source: Mapping[str, Any],
+        transform: Callable[[Any], _T],
+        label: str,
+        *,
+        cache_per_step: bool = False,
+    ) -> None:
+        self._source = source
+        self._transform = transform
+        self._label = label
+        self._cache: Optional[Dict[str, _T]] = {} if cache_per_step else None
+
+    def _clear_cache(self) -> None:
+        if self._cache is not None:
+            self._cache.clear()
+
+    def __getitem__(self, name: str) -> _T:
+        if name not in self._source:
+            raise KeyError(f"{self._label} 中不存在 '{name}'。")
+        if self._cache is not None:
+            cached = self._cache.get(name)
+            if cached is not None:
+                return cached
+            val = self._transform(self._source[name])
+            self._cache[name] = val
+            return val
+        return self._transform(self._source[name])
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._source)
+
+    def __len__(self) -> int:
+        return len(self._source)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._source
 
 
 class _BaseStepContext:
     """
     物理 `[:step+1]` 只读隔离步进上下文基类
 
-    所有行情、量额、掩码与 extra 视图均以零拷贝只读视图（writeable=False）暴露，
+    所有行情、量额、掩码、extra 与平行容器（matrix / events / fields）均以只读隔离视图暴露，
     严禁用户回调原地篡改底层 Panel 缓冲或窥探未来时间步。
     """
 
@@ -26,6 +76,27 @@ class _BaseStepContext:
         self._symbols: Tuple[str, ...] = tuple(panel.symbols)
         self._step: int = 0
         self.state: Dict[str, Any] = {}
+        self._matrix_proxy: _StepContainerProxy[Matrix] = _StepContainerProxy(
+            panel.matrix,
+            lambda m: m._prefix_readonly_view(self._step + 1),
+            "Panel.matrix",
+        )
+        self._events_proxy: _StepContainerProxy[EventTable] = _StepContainerProxy(
+            panel.events,
+            lambda ev: ev.slice(self._step + 1).readonly_view(),
+            "Panel.events",
+            cache_per_step=True,
+        )
+        self._fields_proxy: _StepContainerProxy[FieldTable] = _StepContainerProxy(
+            panel.fields,
+            lambda fd: fd.readonly_view(),
+            "Panel.fields",
+        )
+
+    def _set_step(self, step: int) -> None:
+        """推进时间步并清空单步 EventTable 切片缓存，避免同 Bar 重复 filter"""
+        self._step = step
+        self._events_proxy._clear_cache()
 
     # ---- 时间与标的基础属性 ----
 
@@ -119,53 +190,30 @@ class _BaseStepContext:
         - `ctx['close', -1, 'sh.600000']` -> float 单股当前收盘价
         - `ctx['adj_close', -20:, 'sh.600000']` -> (<=20,) 单股近 20 根只读视图
         """
-        end = self._step + 1
-        if isinstance(key, str):
-            arr = self._panel._get_array(key)[:end]
-            return _readonly_array_view(arr)
-        if isinstance(key, tuple) and 1 <= len(key) <= 3:
-            arr = self._panel._get_array(key[0])[:end]
-            if len(key) == 1:
-                return _readonly_array_view(arr)
-            if len(key) == 2:
-                return self._panel._index_array(
-                    arr, time_key=key[1], has_time=True, readonly=True
-                )
-            return self._panel._index_array(
-                arr,
-                time_key=key[1],
-                sym_key=key[2],
-                has_time=True,
-                has_sym=True,
-                readonly=True,
-            )
-        raise KeyError(
-            "Context 下标格式必须为 ctx[col]、ctx[col, time] 或 ctx[col, time, symbol]。"
+        return _dispatch_getitem(
+            key,
+            self._panel._get_array,
+            self._panel.symbol_to_idx,
+            self._panel.n_symbols,
+            "Panel",
+            time_end=self._step + 1,
+            readonly=True,
+            error_msg="Context 下标格式必须为 ctx[col]、ctx[col, time] 或 ctx[col, time, symbol]。",
         )
 
-    # ---- events / fields 辅助模态防未来访问 ----
+    # ---- matrix / events / fields 平行容器只读代理（与 Panel 完全对称）----
 
-    def event(
-        self,
-        name: str,
-        symbol: Optional[str] = None,
-    ) -> Union[Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
-        """查询事件表 name 在当前步的事件记录（不传 symbol 返回 {sym: rows}，传则返回 list[dict]）"""
-        if name not in self._panel.events:
-            raise KeyError(f"Panel.events 中不存在事件表 '{name}'。")
-        et = self._panel.events[name]
-        if symbol is None:
-            return et.at(self._step)
-        return et.at_symbol(self._step, symbol)
+    @property
+    def matrix(self) -> Mapping[str, Matrix]:
+        """平行二维矩阵只读映射：ctx.matrix['us'] 返回 [:step+1] 只读 Matrix 前缀视图"""
+        return self._matrix_proxy
 
-    def event_history(self, name: str) -> EventTable:
-        """获取截至当前步（含）的事件表只读前缀切片（含截断后的 .df），杜绝未来事件泄漏"""
-        if name not in self._panel.events:
-            raise KeyError(f"Panel.events 中不存在事件表 '{name}'。")
-        return self._panel.events[name].slice(self._step + 1)
+    @property
+    def events(self) -> Mapping[str, EventTable]:
+        """离散事件表只读映射：ctx.events['ev'] 返回 [:step+1] 截断只读 EventTable（支持 .at(-1)）"""
+        return self._events_proxy
 
-    def field(self, name: str) -> FieldTable:
-        """获取静态属性表 FieldTable（支持 .df 与 .query(**conds) 正/反查）"""
-        if name not in self._panel.fields:
-            raise KeyError(f"Panel.fields 中不存在静态表 '{name}'。")
-        return self._panel.fields[name]
+    @property
+    def fields(self) -> Mapping[str, FieldTable]:
+        """静态属性表只读映射：ctx.fields['ind'] 返回只读 FieldTable"""
+        return self._fields_proxy

@@ -21,8 +21,10 @@ from cq.engine.config import (
     ReportConfig,
 )
 from cq.engine.guard import LookaheadBiasError, check_lookahead
+from cq.engine.matrix import Matrix
 from cq.engine.metrics import PerformanceMetrics
-from cq.engine.panel import Panel, infer_limit_masks
+from cq.engine.panel import Panel
+from cq.engine.panel_ops import infer_limit_masks
 from cq.engine.result import BacktestResult
 from cq.engine.signal import (
     FactorResult,
@@ -36,6 +38,7 @@ from cq.engine.tables import EventTable, FieldTable
 __all__ = [
     # 数据底座
     "Panel",
+    "Matrix",
     "EventTable",
     "FieldTable",
     "infer_limit_masks",

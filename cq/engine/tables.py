@@ -7,12 +7,17 @@
 - FieldTable: 支持 1:1 与 1:N 静态属性/行业/概念板块映射，提供 get() / mask() / labels()。
 """
 
+from datetime import timedelta
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Union
 import numpy as np
 import polars as pl
 
-from cq.engine.time_utils import extract_timestamps_series, timestamps_to_day_keys
+from cq.engine.time_utils import (
+    extract_timestamps_series,
+    shift_timestamps_ms,
+    timestamps_to_day_keys,
+)
 
 _VALID_EVENT_AGGS = ("sum", "mean", "last", "first", "max", "min", "count")
 
@@ -64,10 +69,10 @@ class EventTable:
     ):
         self.dates: np.ndarray = np.ascontiguousarray(np.asarray(dates), dtype=np.int64)
         self.n_steps: int = int(self.dates.size)
-        self.symbols: List[str] = [str(s) for s in symbols]
+        self.symbols: Sequence[str] = [str(s) for s in symbols]
         self.n_symbols: int = len(self.symbols)
         self.symbol_to_idx: Dict[str, int] = {s: i for i, s in enumerate(self.symbols)}
-        self.columns: List[str] = list(columns)
+        self.columns: Sequence[str] = list(columns)
         self._by_step: Dict[int, Dict[str, List[Dict[str, Any]]]] = by_step
         if df is not None and _row_steps is not None:
             self.df: pl.DataFrame = df
@@ -94,18 +99,25 @@ class EventTable:
         dates: np.ndarray,
         symbols: Sequence[str],
         *,
-        align_by: Literal["exact", "day"] = "exact",
+        align_by: Literal["exact", "day", "asof"] = "exact",
         tz: str = "UTC",
+        offset: Union[int, float, timedelta, str] = 0,
+        filter_symbols: bool = False,
     ) -> "EventTable":
         """
         从 Polars DataFrame/LazyFrame 构建按 Panel 时间轴对齐的 EventTable。
 
         Args:
-            align_by: 'exact'（默认，精确毫秒匹配，零时区歧义）或 'day'（按 tz 时区自然日归并，仅限日线及以上）。
-            tz: align_by='day' 时的 IANA 时区名（如 'Asia/Shanghai'、'America/New_York'、'UTC'）。
+            align_by:
+                - 'exact'（默认）：精确毫秒匹配。
+                - 'day'：按 tz 时区自然日归并（仅限日线及以上）。
+                - 'asof'：防未来顺延，事件向后挂到第一根满足 `bar_ts >= eff_event_ts` 的 Bar（原生支持 1d/1m 混频与盘后事件）。
+            tz: `align_by='day'` 时的 IANA 时区名（如 'Asia/Shanghai'、'UTC'）。
+            offset: 仅当事件入库时间不等于真实可用时刻时传入（默认 0，支持 `'+3h'` / `'-1h'` / `timedelta` / 毫秒）。
+            filter_symbols: 是否过滤掉不在主标的池 `symbols` 中的事件；默认 False（保留跨市场/全局事件）。
         """
-        if align_by not in ("exact", "day"):
-            raise ValueError(f"align_by 仅支持 'exact' 或 'day'，实际为: '{align_by}'")
+        if align_by not in ("exact", "day", "asof"):
+            raise ValueError(f"align_by 仅支持 'exact'、'day' 或 'asof'，实际为: '{align_by}'")
 
         df_in = _collect_polars_df(df, "events")
         dates_arr = np.ascontiguousarray(np.asarray(dates), dtype=np.int64)
@@ -130,52 +142,73 @@ class EventTable:
         if ts_series.null_count() > 0:
             raise ValueError("EventTable 的时间列包含 null 值。")
 
-        # 按 _std_ts 稳定排序，确保 first/last 聚合与输入顺序无关
-        df_std = (
-            df_in.with_columns(
-                pl.col("symbol").cast(pl.String),
-                ts_series.alias("_std_ts"),
-            )
-            .filter(pl.col("symbol").is_in(sym_list))
-            .sort("_std_ts", maintain_order=True)
+        raw_ev_ts = ts_series.to_numpy().astype(np.int64)
+        eff_ev_ts = shift_timestamps_ms(raw_ev_ts, offset)
+
+        df_std = df_in.with_columns(
+            pl.col("symbol").cast(pl.String),
+            pl.Series("_eff_ts", eff_ev_ts, dtype=pl.Int64),
         )
+        if filter_symbols:
+            df_std = df_std.filter(pl.col("symbol").is_in(sym_list))
+        # 按偏移后真实可用时间戳稳定排序，确保 first/last 聚合遵循因果时序
+        df_std = df_std.sort("_eff_ts", maintain_order=True)
+
         if df_std.is_empty():
             return cls(
                 dates=dates_arr,
                 symbols=sym_list,
                 columns=df_in.columns,
                 by_step={},
-                df=df_std.drop("_std_ts"),
+                df=df_std.drop("_eff_ts"),
                 _row_steps=np.empty(0, dtype=np.int64),
             )
 
-        # 构建时间戳/时区自然日 -> step 映射
-        if align_by == "day":
-            panel_day_keys = timestamps_to_day_keys(dates_arr, tz)
-            if len(np.unique(panel_day_keys)) != len(panel_day_keys):
-                raise ValueError(
-                    "Panel 包含同日多根 Bar（分钟线/高频），不支持 align_by='day'，请使用 align_by='exact'。"
-                )
-            key_to_step = {int(k): i for i, k in enumerate(panel_day_keys)}
-            ev_keys = timestamps_to_day_keys(df_std["_std_ts"].to_numpy().astype(np.int64), tz)
-        else:
-            key_to_step = {int(ts): i for i, ts in enumerate(dates_arr)}
-            ev_keys = df_std["_std_ts"].to_numpy().astype(np.int64)
+        eff_tgt_ts = dates_arr
+        ev_eff_sorted = df_std["_eff_ts"].to_numpy().astype(np.int64)
+        df_clean = df_std.drop("_eff_ts")
+        rows = df_clean.to_dicts()
 
         by_step: Dict[int, Dict[str, List[Dict[str, Any]]]] = {}
-        df_clean = df_std.drop("_std_ts")
-        rows = df_clean.to_dicts()
         matched_mask = np.zeros(len(rows), dtype=np.bool_)
         matched_steps: List[int] = []
-        for idx_r, (row, lookup_key) in enumerate(zip(rows, ev_keys)):
-            step = key_to_step.get(int(lookup_key))
-            if step is None:
-                continue
-            matched_mask[idx_r] = True
-            matched_steps.append(step)
-            sym = row["symbol"]
-            step_bucket = by_step.setdefault(step, {})
-            step_bucket.setdefault(sym, []).append(row)
+
+        if align_by == "asof":
+            if eff_tgt_ts.size > 1 and not np.all(eff_tgt_ts[1:] > eff_tgt_ts[:-1]):
+                raise ValueError("Panel dates 必须严格升序。")
+            pos = np.searchsorted(eff_tgt_ts, ev_eff_sorted, side="left")
+            n_steps = eff_tgt_ts.size
+            for idx_r, (row, step_raw) in enumerate(zip(rows, pos)):
+                step = int(step_raw)
+                if step >= n_steps:
+                    continue
+                matched_mask[idx_r] = True
+                matched_steps.append(step)
+                sym = row["symbol"]
+                step_bucket = by_step.setdefault(step, {})
+                step_bucket.setdefault(sym, []).append(row)
+        else:
+            if align_by == "day":
+                panel_day_keys = timestamps_to_day_keys(eff_tgt_ts, tz)
+                if len(np.unique(panel_day_keys)) != len(panel_day_keys):
+                    raise ValueError(
+                        "Panel 包含同日多根 Bar（分钟线/高频），不支持 align_by='day'，请使用 align_by='exact' 或 'asof'。"
+                    )
+                key_to_step = {int(k): i for i, k in enumerate(panel_day_keys)}
+                ev_keys = timestamps_to_day_keys(ev_eff_sorted, tz)
+            else:
+                key_to_step = {int(ts): i for i, ts in enumerate(eff_tgt_ts)}
+                ev_keys = ev_eff_sorted
+
+            for idx_r, (row, lookup_key) in enumerate(zip(rows, ev_keys)):
+                step = key_to_step.get(int(lookup_key))
+                if step is None:
+                    continue
+                matched_mask[idx_r] = True
+                matched_steps.append(step)
+                sym = row["symbol"]
+                step_bucket = by_step.setdefault(step, {})
+                step_bucket.setdefault(sym, []).append(row)
 
         aligned_df = df_clean.filter(pl.Series(matched_mask))
         return cls(
@@ -187,20 +220,28 @@ class EventTable:
             _row_steps=np.asarray(matched_steps, dtype=np.int64),
         )
 
+    def _normalize_step(self, step: int) -> int:
+        if isinstance(step, bool) or not isinstance(step, (int, np.integer)):
+            raise TypeError(f"step 必须为整数，实际为: {type(step).__name__}")
+        idx = int(step)
+        if idx < 0:
+            idx += self.n_steps
+        if not (0 <= idx < self.n_steps):
+            raise IndexError(f"step={step} 超出 EventTable 范围 [{-self.n_steps}, {self.n_steps - 1}]。")
+        return idx
+
     def at(self, step: int) -> Dict[str, List[Dict[str, Any]]]:
-        """获取第 step 步的全部事件字典副本 {symbol: [row_dict, ...]}（防御调用方原地污染）"""
-        if not (0 <= step < self.n_steps):
-            raise IndexError(f"step={step} 超出 EventTable 范围 [0, {self.n_steps - 1}]。")
-        bucket = self._by_step.get(step)
+        """获取第 step 步的全部事件字典副本（支持 -1 取最新步，防御调用方原地污染）"""
+        idx = self._normalize_step(step)
+        bucket = self._by_step.get(idx)
         if not bucket:
             return {}
         return {sym: [dict(r) for r in rows] for sym, rows in bucket.items()}
 
     def at_symbol(self, step: int, symbol: str) -> List[Dict[str, Any]]:
-        """获取第 step 步指定标的的事件记录列表副本（防御调用方原地污染）"""
-        if not (0 <= step < self.n_steps):
-            raise IndexError(f"step={step} 超出 EventTable 范围 [0, {self.n_steps - 1}]。")
-        bucket = self._by_step.get(step)
+        """获取第 step 步指定标的的事件记录列表副本（支持 -1 取最新步，防御调用方原地污染）"""
+        idx = self._normalize_step(step)
+        bucket = self._by_step.get(idx)
         if not bucket:
             return []
         rows = bucket.get(symbol)
@@ -213,10 +254,10 @@ class EventTable:
         dates_v.flags.writeable = False
         ro.dates = dates_v
         ro.n_steps = self.n_steps
-        ro.symbols = list(self.symbols)
+        ro.symbols = tuple(self.symbols)
         ro.n_symbols = self.n_symbols
         ro.symbol_to_idx = MappingProxyType(dict(self.symbol_to_idx))
-        ro.columns = list(self.columns)
+        ro.columns = tuple(self.columns)
         ro._by_step = self._by_step
         ro.df = self.df
         row_steps_v = self._row_steps.view()
@@ -231,8 +272,8 @@ class EventTable:
         """
         return _query_polars_df(self.df, conds, "EventTable")
 
-    def slice(self, end: int, start: int = 0) -> "EventTable":
-        """截取时间区间 [start:end] 并重排步索引（同步截断 df，确保零未来泄漏）"""
+    def slice(self, end: int, *, start: int = 0) -> "EventTable":
+        """截取时间区间 [start:end] 并重排步索引（start 强制关键字防位置误传，同步截断 df 确保零未来泄漏）"""
         if not (0 <= start < end <= self.n_steps):
             raise ValueError(f"非法事件切片区间 [{start}:{end}]。")
         sliced: Dict[int, Dict[str, List[Dict[str, Any]]]] = {
@@ -265,10 +306,11 @@ class EventTable:
         mask = np.zeros((self.n_steps, self.n_symbols), dtype=np.bool_)
         for step, bucket in self._by_step.items():
             for sym, rows in bucket.items():
-                if not rows:
+                s_idx = self.symbol_to_idx.get(sym)
+                if s_idx is None or not rows:
                     continue
                 if where is None or any(bool(where(dict(r))) for r in rows):
-                    mask[step, self.symbol_to_idx[sym]] = True
+                    mask[step, s_idx] = True
         return mask
 
     def to_matrix(
@@ -295,7 +337,9 @@ class EventTable:
         mat = np.full((self.n_steps, self.n_symbols), fill_value, dtype=np.float64)
         for step, bucket in self._by_step.items():
             for sym, rows in bucket.items():
-                s_idx = self.symbol_to_idx[sym]
+                s_idx = self.symbol_to_idx.get(sym)
+                if s_idx is None:
+                    continue
                 if agg == "count" and col is None:
                     mat[step, s_idx] = float(len(rows))
                     continue
@@ -354,9 +398,9 @@ class FieldTable:
         *,
         df: Optional[pl.DataFrame] = None,
     ):
-        self.symbols: List[str] = [str(s) for s in symbols]
+        self.symbols: Sequence[str] = [str(s) for s in symbols]
         self.n_symbols: int = len(self.symbols)
-        self.columns: List[str] = list(columns)
+        self.columns: Sequence[str] = list(columns)
         self._by_symbol: Dict[str, List[Dict[str, Any]]] = by_symbol
         if df is not None:
             self.df: pl.DataFrame = df
@@ -412,9 +456,9 @@ class FieldTable:
     def readonly_view(self) -> "FieldTable":
         """返回只读视图 FieldTable"""
         ro = object.__new__(FieldTable)
-        ro.symbols = list(self.symbols)
+        ro.symbols = tuple(self.symbols)
         ro.n_symbols = self.n_symbols
-        ro.columns = list(self.columns)
+        ro.columns = tuple(self.columns)
         ro._by_symbol = self._by_symbol
         ro.df = self.df
         return ro

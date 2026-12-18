@@ -2,12 +2,13 @@
 Panel 纯数组辅助、复权前向填充、一字板涨跌停推断与标准长表导出 (cq.engine.panel_ops)
 """
 
+from datetime import timedelta
 from typing import Any, Callable, Dict, Literal, Mapping, Optional, Sequence, Tuple, Union
 from numba import njit
 import numpy as np
 import polars as pl
 
-from cq.engine.time_utils import ts_array_to_iso_series
+from cq.engine.time_utils import shift_timestamps_ms, ts_array_to_iso_series
 
 
 def is_real_numeric_or_bool(dtype: np.dtype) -> bool:
@@ -69,6 +70,117 @@ def _readonly_array_view(arr: np.ndarray) -> np.ndarray:
     view = arr.view()
     view.flags.writeable = False
     return view
+
+
+def _resolve_symbol_idx(
+    symbol: Union[str, int, np.integer],
+    symbol_to_idx: Mapping[str, int],
+    n_symbols: int,
+    owner: str,
+) -> int:
+    """O(1) 解析标的代码或整数索引（供 Panel / Matrix 共享）"""
+    if isinstance(symbol, (int, np.integer)) and not isinstance(symbol, bool):
+        idx = int(symbol)
+        if 0 <= idx < n_symbols:
+            return idx
+        raise IndexError(f"标的索引 {idx} 超出范围 [0, {n_symbols - 1}]。")
+    if isinstance(symbol, str):
+        if symbol in symbol_to_idx:
+            return symbol_to_idx[symbol]
+        raise KeyError(f"标的代码 '{symbol}' 不在当前 {owner} 中。")
+    raise TypeError(f"不支持的标的索引类型: {type(symbol)}")
+
+
+def _resolve_symbol_key(
+    sym_key: Any,
+    symbol_to_idx: Mapping[str, int],
+    n_symbols: int,
+    owner: str,
+) -> Any:
+    """将标的代码/代码列表解析为 NumPy 可用整数下标，原样透传 slice/ndarray"""
+    if isinstance(sym_key, str):
+        return _resolve_symbol_idx(sym_key, symbol_to_idx, n_symbols, owner)
+    if isinstance(sym_key, (int, np.integer)) and not isinstance(sym_key, bool):
+        return _resolve_symbol_idx(sym_key, symbol_to_idx, n_symbols, owner)
+    if isinstance(sym_key, (list, tuple)):
+        return [_resolve_symbol_idx(s, symbol_to_idx, n_symbols, owner) for s in sym_key]
+    return sym_key
+
+
+def _index_array(
+    arr: np.ndarray,
+    symbol_to_idx: Mapping[str, int],
+    n_symbols: int,
+    owner: str,
+    time_key: Any = None,
+    sym_key: Any = None,
+    *,
+    has_time: bool = False,
+    has_sym: bool = False,
+    readonly: bool = False,
+) -> Any:
+    """按 (time, symbol) 统一切片/索引数组（供 Panel / Matrix / Context 共享）"""
+    if has_sym:
+        if arr.ndim != 2:
+            raise IndexError("1D 字段不支持按标的索引。")
+        res = arr[time_key, _resolve_symbol_key(sym_key, symbol_to_idx, n_symbols, owner)]
+    elif has_time:
+        res = arr[time_key]
+    else:
+        res = arr
+
+    if isinstance(res, np.ndarray):
+        return _readonly_array_view(res) if readonly else res
+    if isinstance(res, np.generic):
+        return res.item()
+    return res
+
+
+def _dispatch_getitem(
+    key: Any,
+    get_array: Callable[[str], np.ndarray],
+    symbol_to_idx: Mapping[str, int],
+    n_symbols: int,
+    owner: str,
+    *,
+    time_end: Optional[int] = None,
+    readonly: bool = False,
+    error_msg: str,
+) -> Any:
+    """统一分发 `[field]` / `[field, time]` / `[field, time, symbol]` 下标语法（SSOT）"""
+    if isinstance(key, str):
+        arr = get_array(key)
+        if time_end is not None:
+            arr = arr[:time_end]
+        return _readonly_array_view(arr) if (readonly and time_end is not None) else arr
+    if isinstance(key, tuple) and 1 <= len(key) <= 3:
+        arr = get_array(key[0])
+        if time_end is not None:
+            arr = arr[:time_end]
+        if len(key) == 1:
+            return _readonly_array_view(arr) if (readonly and time_end is not None) else arr
+        if len(key) == 2:
+            return _index_array(
+                arr,
+                symbol_to_idx,
+                n_symbols,
+                owner,
+                time_key=key[1],
+                has_time=True,
+                readonly=readonly,
+            )
+        return _index_array(
+            arr,
+            symbol_to_idx,
+            n_symbols,
+            owner,
+            time_key=key[1],
+            sym_key=key[2],
+            has_time=True,
+            has_sym=True,
+            readonly=readonly,
+        )
+    raise KeyError(error_msg)
 
 
 @njit(nogil=True, cache=True)
@@ -288,3 +400,64 @@ def matrix_dict_to_frame(
             vals = vals.astype(np.int64, copy=False)
         cols[col_name] = vals
     return pl.DataFrame(cols)
+
+
+def _align_asof(
+    source_values: np.ndarray,
+    source_dates: np.ndarray,
+    target_dates: np.ndarray,
+    *,
+    offset: Union[int, float, timedelta, str] = 0,
+    fill_value: float = float("nan"),
+) -> np.ndarray:
+    """
+    跨表/跨市场/混频防未来 asof backward 纯数组对齐原语（仅限内部调用）。
+
+    入库时间戳本身已代表真实可用时刻时无需传 `offset`（默认 0）。
+    仅当参考源入库时间需偏置时传入 `offset`：
+    `'+3h'` / `'3h'` 表示延后 3 小时才可见，`'-1m'` 表示提前 1 分钟可见（支持 `ms/s/m/h/d`、`timedelta`、毫秒整数）。
+
+    严格满足因果门控 `shift(source_dates, offset) <= target_dates`。
+    """
+    tgt_dates_raw = np.asarray(target_dates)
+    if tgt_dates_raw.ndim != 1 or tgt_dates_raw.size == 0:
+        raise ValueError(f"target_dates 必须为非空 1D 时间戳数组，实际形状: {tgt_dates_raw.shape}")
+    if not np.issubdtype(tgt_dates_raw.dtype, np.integer):
+        raise TypeError(f"target_dates 必须为整型数组，实际 dtype={tgt_dates_raw.dtype}")
+
+    src_dates_raw = np.asarray(source_dates)
+    if src_dates_raw.ndim != 1 or src_dates_raw.size == 0:
+        raise ValueError(f"source_dates 必须为非空 1D 时间戳数组，实际形状: {src_dates_raw.shape}")
+    if not np.issubdtype(src_dates_raw.dtype, np.integer):
+        raise TypeError(f"source_dates 必须为整型数组，实际 dtype={src_dates_raw.dtype}")
+
+    raw_arr = np.asarray(source_values)
+    if not is_real_numeric_or_bool(raw_arr.dtype):
+        raise TypeError(
+            f"source_values 必须为实数数值或布尔数组，实际 dtype={raw_arr.dtype}。"
+        )
+    if raw_arr.ndim not in (1, 2) or raw_arr.shape[0] != src_dates_raw.size:
+        raise ValueError(
+            f"source_values 第一维长度 ({raw_arr.shape[0] if raw_arr.ndim >= 1 else '0D'}) "
+            f"必须与 source_dates 长度 ({src_dates_raw.size}) 一致，且仅支持 1D/2D。"
+        )
+    src_arr = np.asarray(raw_arr, dtype=np.float64)
+
+    eff_src = shift_timestamps_ms(src_dates_raw, offset)
+    eff_tgt = np.ascontiguousarray(tgt_dates_raw, dtype=np.int64)
+
+    if eff_src.size > 1 and not np.all(eff_src[1:] > eff_src[:-1]):
+        raise ValueError("偏移后的 source_dates 必须严格升序且无重复时间戳。")
+
+    pos = np.searchsorted(eff_src, eff_tgt, side="right") - 1
+    valid = pos >= 0
+    if src_arr.ndim == 1:
+        out = np.full(eff_tgt.size, fill_value, dtype=np.float64)
+        if np.any(valid):
+            out[valid] = src_arr[pos[valid]]
+        return out
+
+    out = np.full((eff_tgt.size, src_arr.shape[1]), fill_value, dtype=np.float64)
+    if np.any(valid):
+        out[valid, :] = src_arr[pos[valid], :]
+    return out

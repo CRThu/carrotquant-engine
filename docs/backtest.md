@@ -68,7 +68,7 @@ bt.export("artifacts/bt", data_format="parquet")
 - **时间与标的**：`step`、`timestamp`、`dates`、 `symbols`、`n_symbols`、`symbol_idx(symbol)`
 - **行情与掩码 `[:step+1]` 只读视图**：`open/high/low/close`、`adj_open/adj_high/adj_low/adj_close`、`volume`、`amount`、`can_buy`、`can_sell`
 - **统一多维索引**：`ctx[col]` / `ctx[col, time]` / `ctx[col, time, symbol]`（覆盖内置列与 `extra`，如 `ctx["pe", -1]`、`ctx["close", -1, "sh.600000"]`、`ctx["adj_close", -20:, "sh.600000"]`）
-- **辅助模态**：`event(name, symbol=None)` / `event_history(name)`（含防未来 `.df` 与 `.query()`）、`field(name)`（含 `.df` 与 `.query()`）
+- **平行容器（与 `Panel` 完全对称的只读代理）**：`ctx.matrix[name]`（`[:step+1]` 只读 `Matrix`）、`ctx.events[name]`（`[:step+1]` 截断只读 `EventTable`，支持 `.at(-1)` / `.at_symbol(-1, sym)` / `.df` / `.query()`）、`ctx.fields[name]`（只读 `FieldTable`）
 - **账户只读状态**：`cash`、`portfolio_value`、`positions`、`available_positions`、`avg_costs`、`position(symbol)`、`available_position(symbol)`
 - **自定义状态**：`state: dict`
 - **下单方法**（`symbol` 支持代码 `str` 或索引 `int`）：

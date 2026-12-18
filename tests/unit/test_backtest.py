@@ -535,14 +535,12 @@ class TestDualRouteParityAndBarContext:
                 "pe": np.ones(base.shape),
                 "regime": np.arange(base.n_steps, dtype=np.float64),
             },
-            events={"news": ev_df},
-            fields={"info": fld_df},
-        )
+        ).add_event("news", ev_df).add_field("info", fld_df)
 
         observed = {}
 
         def on_bar(ctx: cqe.BarContext) -> None:
-            # 验证基础与三模态属性访问（所有行情/掩码视图统一为 [:step+1] 只读切片）
+            # 验证基础与 matrix/events/fields 容器属性访问（所有行情/掩码视图统一为 [:step+1] 只读切片）
             t1 = ctx.step + 1
             assert ctx.dates.shape == (t1,)
             assert ctx.symbol_idx("sh.600000") == 0
@@ -558,13 +556,13 @@ class TestDualRouteParityAndBarContext:
             assert ctx["pe", -1, "sh.600000"] == 1.0
             assert ctx["regime", -1] == float(ctx.step)
             assert ctx["close", -1, "sh.600000"] == float(panel.close[ctx.step, 0])
-            assert ctx.field("info").query(symbol="sh.600000")["industry"].to_list() == ["bank"]
-            assert ctx.field("info").query(industry="tech")["symbol"].to_list() == ["sh.600001"]
-            assert ctx.event_history("news").n_steps == t1
+            assert ctx.fields["info"].query(symbol="sh.600000")["industry"].to_list() == ["bank"]
+            assert ctx.fields["info"].query(industry="tech")["symbol"].to_list() == ["sh.600001"]
+            assert ctx.events["news"].n_steps == t1
 
             if ctx.step == 1:
-                observed["ev_all"] = ctx.event("news")
-                observed["ev_sym"] = ctx.event("news", "sh.600000")
+                observed["ev_all"] = ctx.events["news"].at(-1)
+                observed["ev_sym"] = ctx.events["news"].at_symbol(-1, "sh.600000")
                 # 同 Bar 连续 buy 累加 + buy(0) 忽略
                 ctx.buy("sh.600000", 100)
                 ctx.buy(0, 200)
@@ -611,11 +609,11 @@ class TestDualRouteParityAndBarContext:
             with pytest.raises(KeyError):
                 _ = ctx[123]
             with pytest.raises(KeyError):
-                ctx.event("missing")
+                _ = ctx.events["missing"]
             with pytest.raises(KeyError):
-                ctx.event_history("missing")
+                _ = ctx.fields["missing"]
             with pytest.raises(KeyError):
-                ctx.field("missing")
+                _ = ctx.matrix["missing"]
             with pytest.raises(TypeError):
                 ctx.buy(True, 100)  # type: ignore[arg-type]
             with pytest.raises(IndexError):

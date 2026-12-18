@@ -2,33 +2,64 @@
 统一行情数据面板 (cq.engine.panel)
 
 作为 CarrotQuant Engine 的统一数据面板（SSOT），原生零拷贝对接
-cq.data.MatrixData，并组合 EventTable / FieldTable 完整覆盖 timeseries / events / fields 三模态。
+cq.data.MatrixData，并统一持有平行二维矩阵 Matrix、EventTable 与 FieldTable。
 """
 
+from datetime import timedelta
 from types import MappingProxyType
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import polars as pl
 
+from cq.engine.matrix import (
+    Matrix,
+    _is_matrix_data_like,
+    _normalize_matrix_source,
+    _pivot_long_df,
+    _validate_dates_1d_strict,
+    _validate_matrix_alignment,
+    _validate_slot_name,
+    _validate_symbols_unique,
+)
 from cq.engine.panel_ops import (
     _as_2d_bool,
     _as_2d_float64,
     _derive_factors_from_pre_close_2d,
+    _dispatch_getitem,
     _ffill_positive_2d,
-    _has_duplicate_flat_idx,
     _readonly_array_view,
-    infer_limit_masks,
-    is_real_numeric_or_bool,
+    _resolve_symbol_idx,
     matrix_dict_to_frame,
-    nan_safe_float,
 )
 from cq.engine.tables import EventTable, FieldTable, _collect_polars_df
 from cq.engine.time_utils import (
     extract_timestamps_series,
+    parse_offset_ms,
     timestamps_to_day_keys,
 )
 
 REQUIRED_OHLC_FIELDS: Tuple[str, ...] = ("open", "high", "low", "close")
+_RESERVED_EXTRA_KEYS = frozenset(
+    {
+        "dates",
+        "open",
+        "high",
+        "low",
+        "close",
+        "adj_open",
+        "adj_high",
+        "adj_low",
+        "adj_close",
+        "adj_factors",
+        "volume",
+        "amount",
+        "can_buy",
+        "can_sell",
+        "is_tradable",
+        "ffill_close",
+        "benchmark",
+    }
+)
 
 
 def _is_adjustment_factors_like(obj: Any) -> bool:
@@ -138,34 +169,6 @@ def _resolve_adj_factors_matrix(
     return _ffill_positive_2d(raw_mat)
 
 
-def _is_matrix_data_like(obj: Any) -> bool:
-    """鸭子类型识别 cq.data.MatrixData（零硬依赖 cq.data）"""
-    return (
-        hasattr(obj, "dates")
-        and hasattr(obj, "symbols")
-        and hasattr(obj, "arrays")
-        and isinstance(getattr(obj, "arrays"), dict)
-    )
-
-
-def _validate_matrix_alignment(
-    base_dates: np.ndarray,
-    base_symbols: List[str],
-    other: Any,
-    label: str,
-) -> None:
-    """严格校验副 MatrixData 与主矩阵的时间轴、标的列表完全一致"""
-    other_dates_raw = np.asarray(other.dates)
-    if not np.issubdtype(other_dates_raw.dtype, np.integer):
-        raise TypeError(f"'{label}' 的 dates 必须为整型数组，实际 dtype={other_dates_raw.dtype}")
-    other_dates = np.asarray(other_dates_raw, dtype=np.int64)
-    if not np.array_equal(base_dates, other_dates):
-        raise ValueError(f"'{label}' 与主矩阵的 dates 时间轴不一致，禁止静默错位。")
-    other_symbols = [str(s) for s in other.symbols]
-    if base_symbols != other_symbols:
-        raise ValueError(f"'{label}' 与主矩阵的 symbols 标的列表不一致，禁止静默错位。")
-
-
 class Panel:
     """
     全市场对齐行情数据面板 (T, N)
@@ -179,7 +182,8 @@ class Panel:
         can_buy / can_sell: (T, N) bool 非对称可交易掩码。
         ffill_close: (T, N) 预计算前向填充原始收盘价（停牌估值用）。
         benchmark: 可选 (T,) float64 基准价格序列。
-        extra: 额外对齐数值矩阵字典，支持 (T, N) 或 (T,) 形状。
+        extra: 同池主矩阵扩展列字典，支持 (T, N) 或 (T,) 形状。
+        matrix: 平行二维矩阵字典 {name: Matrix}（独立标的池 (T, M)）。
         events: 离散事件表字典 {name: EventTable}（适配 cq.data.events）。
         fields: 静态属性表字典 {name: FieldTable}（适配 cq.data.fields）。
     """
@@ -205,32 +209,20 @@ class Panel:
         is_tradable: Optional[np.ndarray] = None,
         benchmark: Optional[np.ndarray] = None,
         extra: Optional[Dict[str, np.ndarray]] = None,
-        events: Optional[Dict[str, Union[EventTable, pl.DataFrame, pl.LazyFrame]]] = None,
-        fields: Optional[Dict[str, Union[FieldTable, pl.DataFrame, pl.LazyFrame]]] = None,
-        event_align_by: Literal["exact", "day"] = "exact",
-        event_tz: str = "UTC",
+        matrix: Optional[Dict[str, Matrix]] = None,
+        events: Optional[Dict[str, EventTable]] = None,
+        fields: Optional[Dict[str, FieldTable]] = None,
         _ffill_close: Optional[np.ndarray] = None,
         _precomputed_adj: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None,
+        _precomputed_adj_factors: Optional[np.ndarray] = None,
     ):
-        raw_dates = np.asarray(dates)
-        if raw_dates.ndim != 1 or raw_dates.size == 0:
-            raise ValueError(f"dates 必须为非空 1D 数组，实际形状: {raw_dates.shape}")
-        if not np.issubdtype(raw_dates.dtype, np.integer):
-            raise TypeError(f"dates 必须为整型时间戳数组，实际 dtype={raw_dates.dtype}")
-        dates_arr = np.ascontiguousarray(raw_dates, dtype=np.int64)
-        if dates_arr.size > 1 and not np.all(dates_arr[1:] > dates_arr[:-1]):
-            raise ValueError("dates 必须严格升序且无重复时间戳。")
-
-        sym_list = [str(s) for s in symbols]
-        if len(sym_list) == 0:
-            raise ValueError("symbols 不能为空。")
-        if len(set(sym_list)) != len(sym_list):
-            raise ValueError("symbols 包含重复标的代码。")
+        dates_arr = _validate_dates_1d_strict(dates, "dates")
+        sym_list = _validate_symbols_unique(symbols, "symbols")
 
         expected_shape = (int(dates_arr.size), len(sym_list))
 
         self.dates: np.ndarray = dates_arr
-        self.symbols: List[str] = sym_list
+        self.symbols: Sequence[str] = sym_list
         self.symbol_to_idx: Dict[str, int] = {s: i for i, s in enumerate(sym_list)}
         self.shape: Tuple[int, int] = expected_shape
         self.n_steps, self.n_symbols = expected_shape
@@ -253,7 +245,10 @@ class Panel:
             raise ValueError("adj_factors 与 adj_from_pre_close=True 互斥，请仅启用一种复权来源。")
 
         raw_ffill_close: Optional[np.ndarray] = None
-        if adj_factors is not None:
+        if _precomputed_adj_factors is not None:
+            self.adj_factors: Optional[np.ndarray] = _precomputed_adj_factors
+            self.has_adj: bool = True
+        elif adj_factors is not None:
             self.adj_factors: Optional[np.ndarray] = _resolve_adj_factors_matrix(
                 adj_factors,
                 self.dates,
@@ -363,9 +358,14 @@ class Panel:
         validated_extra: Dict[str, np.ndarray] = {}
         if extra:
             for key, val in extra.items():
+                key_str = str(key)
+                if key_str in _RESERVED_EXTRA_KEYS:
+                    raise ValueError(
+                        f"extra 键名 '{key_str}' 与 Panel 内置字段冲突，请改用其他名称。"
+                    )
                 arr = np.asarray(val)
                 if arr.shape == expected_shape or arr.shape == (self.n_steps,):
-                    validated_extra[str(key)] = np.ascontiguousarray(arr)
+                    validated_extra[key_str] = np.ascontiguousarray(arr)
                 else:
                     raise ValueError(
                         f"extra['{key}'] 形状必须为 {expected_shape} 或 {(self.n_steps,)}，"
@@ -373,33 +373,50 @@ class Panel:
                     )
         self.extra: Dict[str, np.ndarray] = validated_extra
 
-        # 离散事件表（适配 cq.data.events）
+        # 平行二维矩阵（独立标的池 (T, M)，其他数据源统一经 add_matrix 接入）
+        parsed_matrix: Dict[str, Matrix] = {}
+        if matrix:
+            for key, val in matrix.items():
+                slot = _validate_slot_name(key, "matrix")
+                if not isinstance(val, Matrix):
+                    raise TypeError(
+                        f"Panel(..., matrix=...) 仅接受已对齐的 Matrix 实例，实际为: {type(val).__name__}；"
+                        "其他数据源请使用 panel.add_matrix(...)。"
+                    )
+                if not np.array_equal(val.dates, self.dates):
+                    raise ValueError(f"matrix['{slot}'] 的 dates 时间轴与 Panel 不一致。")
+                parsed_matrix[slot] = val
+        self.matrix: Mapping[str, Matrix] = MappingProxyType(parsed_matrix)
+
+        # 离散事件表（仅接受已对齐 EventTable，外部 DataFrame 统一经 add_event 挂载）
         parsed_events: Dict[str, EventTable] = {}
         if events:
             for key, val in events.items():
-                if isinstance(val, EventTable):
-                    if not np.array_equal(val.dates, self.dates) or val.symbols != self.symbols:
-                        raise ValueError(
-                            f"events['{key}'] 的时间轴或标的列表与 Panel 不一致。"
-                        )
-                    parsed_events[str(key)] = val
-                else:
-                    parsed_events[str(key)] = EventTable.from_df(
-                        val, self.dates, self.symbols, align_by=event_align_by, tz=event_tz
+                slot = _validate_slot_name(key, "events")
+                if not isinstance(val, EventTable):
+                    raise TypeError(
+                        f"Panel(..., events=...) 仅接受已对齐的 EventTable 实例，实际为: {type(val).__name__}；"
+                        "其他数据源请使用 panel.add_event(...)。"
                     )
-        self.events: Dict[str, EventTable] = parsed_events
+                if not np.array_equal(val.dates, self.dates) or tuple(val.symbols) != tuple(self.symbols):
+                    raise ValueError(f"events['{slot}'] 的时间轴或标的列表与 Panel 不一致。")
+                parsed_events[slot] = val
+        self.events: Mapping[str, EventTable] = MappingProxyType(parsed_events)
 
-        # 静态属性表（适配 cq.data.fields）
+        # 静态属性表（仅接受已对齐 FieldTable，外部 DataFrame 统一经 add_field 挂载）
         parsed_fields: Dict[str, FieldTable] = {}
         if fields:
             for key, val in fields.items():
-                if isinstance(val, FieldTable):
-                    if val.symbols != self.symbols:
-                        raise ValueError(f"fields['{key}'] 标的列表与 Panel 不一致。")
-                    parsed_fields[str(key)] = val
-                else:
-                    parsed_fields[str(key)] = FieldTable.from_df(val, self.symbols)
-        self.fields: Dict[str, FieldTable] = parsed_fields
+                slot = _validate_slot_name(key, "fields")
+                if not isinstance(val, FieldTable):
+                    raise TypeError(
+                        f"Panel(..., fields=...) 仅接受已对齐的 FieldTable 实例，实际为: {type(val).__name__}；"
+                        "其他数据源请使用 panel.add_field(...)。"
+                    )
+                if tuple(val.symbols) != tuple(self.symbols):
+                    raise ValueError(f"fields['{slot}'] 标的列表与 Panel 不一致。")
+                parsed_fields[slot] = val
+        self.fields: Mapping[str, FieldTable] = MappingProxyType(parsed_fields)
 
     @property
     def is_tradable(self) -> np.ndarray:
@@ -413,16 +430,7 @@ class Panel:
 
     def get_symbol_idx(self, symbol: Union[str, int, np.integer]) -> int:
         """O(1) 解析标的代码或整数索引"""
-        if isinstance(symbol, (int, np.integer)) and not isinstance(symbol, bool):
-            idx = int(symbol)
-            if 0 <= idx < self.n_symbols:
-                return idx
-            raise IndexError(f"标的索引 {idx} 超出范围 [0, {self.n_symbols - 1}]。")
-        if isinstance(symbol, str):
-            if symbol in self.symbol_to_idx:
-                return self.symbol_to_idx[symbol]
-            raise KeyError(f"标的代码 '{symbol}' 不在当前 Panel 中。")
-        raise TypeError(f"不支持的标的索引类型: {type(symbol)}")
+        return _resolve_symbol_idx(symbol, self.symbol_to_idx, self.n_symbols, "Panel")
 
     def _get_array(self, name: str) -> np.ndarray:
         """统一按字段名类型安全反射解析底层矩阵（先公开 ndarray 属性，后 extra）"""
@@ -436,41 +444,100 @@ class Panel:
             return self.extra[name]
         raise KeyError(f"Panel 中不存在或未提供字段 '{name}'。")
 
-    def _resolve_symbol_key(self, sym_key: Any) -> Any:
-        """将标的代码/代码列表解析为 NumPy 可用整数下标，原样透传 slice/ndarray"""
-        if isinstance(sym_key, str):
-            return self.get_symbol_idx(sym_key)
-        if isinstance(sym_key, (int, np.integer)) and not isinstance(sym_key, bool):
-            return self.get_symbol_idx(sym_key)
-        if isinstance(sym_key, (list, tuple)):
-            return [self.get_symbol_idx(s) for s in sym_key]
-        return sym_key
-
-    def _index_array(
+    def add_matrix(
         self,
-        arr: np.ndarray,
-        time_key: Any = None,
-        sym_key: Any = None,
+        name: str,
+        source: Any,
         *,
-        has_time: bool = False,
-        has_sym: bool = False,
-        readonly: bool = False,
-    ) -> Any:
-        """按 (time, symbol) 统一切片/索引数组（供 Panel.__getitem__ 与 Context.__getitem__ 共享）"""
-        if has_sym:
-            if arr.ndim != 2:
-                raise IndexError("1D 字段不支持按标的索引。")
-            res = arr[time_key, self._resolve_symbol_key(sym_key)]
-        elif has_time:
-            res = arr[time_key]
-        else:
-            res = arr
+        offset: Union[int, float, timedelta, str] = 0,
+        fields: Optional[Sequence[str]] = None,
+        source_dates: Optional[Any] = None,
+        symbols: Optional[Sequence[str]] = None,
+    ) -> "Panel":
+        """
+        不可变浅克隆追加/替换 Panel.matrix 平行二维矩阵 (T, M)，返回新 Panel（零数组拷贝）。
 
-        if isinstance(res, np.ndarray):
-            return _readonly_array_view(res) if readonly else res
-        if isinstance(res, np.generic):
-            return res.item()
-        return res
+        支持源类型：
+        - 已对齐 `Matrix`：校验 dates 一致后直接挂载（可选 `fields` 筛选）；
+        - `MatrixData`（鸭子类型）：按 `offset` 偏移后做防未来 `asof` 对齐；
+        - Polars `DataFrame`/`LazyFrame`：含 `symbol` 列按长表透视，无 `symbol` 列视为单标的 `M=1` 宽表，偏移后 `asof` 对齐；
+        - `Dict[str, np.ndarray]` 或单 `np.ndarray`：结合 `source_dates` 与可选 `symbols` 统一转二维后 `asof` 对齐。
+        """
+        slot = _validate_slot_name(name, "matrix")
+        new_matrix = dict(self.matrix)
+        new_matrix[slot] = _normalize_matrix_source(
+            slot,
+            source,
+            self.dates,
+            offset=offset,
+            fields=fields,
+            source_dates=source_dates,
+            symbols=symbols,
+        )
+        return self._clone(matrix=new_matrix)
+
+    def add_event(
+        self,
+        name: str,
+        source: Union[EventTable, pl.DataFrame, pl.LazyFrame],
+        *,
+        align_by: Literal["exact", "day", "asof"] = "exact",
+        offset: Union[int, float, timedelta, str] = 0,
+        filter_symbols: bool = False,
+        tz: str = "UTC",
+    ) -> "Panel":
+        """
+        不可变浅克隆追加/替换 Panel.events 离散事件表，返回新 Panel（零数组拷贝）。
+        支持已对齐 `EventTable` 或 Polars `DataFrame`/`LazyFrame`。
+        """
+        slot = _validate_slot_name(name, "events")
+        if isinstance(source, EventTable):
+            if (
+                align_by != "exact"
+                or parse_offset_ms(offset) != 0
+                or filter_symbols
+                or tz.upper() != "UTC"
+            ):
+                raise ValueError(
+                    f"events['{slot}'] 已为对齐的 EventTable 实例，"
+                    "不支持 align_by / offset / filter_symbols / tz 参数。"
+                )
+            if not np.array_equal(source.dates, self.dates) or tuple(source.symbols) != tuple(self.symbols):
+                raise ValueError(f"events['{slot}'] 的时间轴或标的列表与 Panel 不一致。")
+            et = source
+        else:
+            et = EventTable.from_df(
+                source,
+                self.dates,
+                self.symbols,
+                align_by=align_by,
+                tz=tz,
+                offset=offset,
+                filter_symbols=filter_symbols,
+            )
+        new_events = dict(self.events)
+        new_events[slot] = et
+        return self._clone(events=new_events)
+
+    def add_field(
+        self,
+        name: str,
+        source: Union[FieldTable, pl.DataFrame, pl.LazyFrame],
+    ) -> "Panel":
+        """
+        不可变浅克隆追加/替换 Panel.fields 静态属性表，返回新 Panel（零数组拷贝）。
+        支持已对齐 `FieldTable` 或 Polars `DataFrame`/`LazyFrame`。
+        """
+        slot = _validate_slot_name(name, "fields")
+        if isinstance(source, FieldTable):
+            if tuple(source.symbols) != tuple(self.symbols):
+                raise ValueError(f"fields['{slot}'] 标的列表与 Panel 不一致。")
+            ft = source
+        else:
+            ft = FieldTable.from_df(source, self.symbols)
+        new_fields = dict(self.fields)
+        new_fields[slot] = ft
+        return self._clone(fields=new_fields)
 
     def __getitem__(self, key: Any) -> Any:
         """
@@ -480,19 +547,13 @@ class Panel:
         - `panel['adj_close', -20:, 'sh.600000']` -> (<=20,) ndarray
         - `panel['close', -1, 'sh.600000']` -> float
         """
-        if isinstance(key, str):
-            return self._get_array(key)
-        if isinstance(key, tuple) and 1 <= len(key) <= 3:
-            arr = self._get_array(key[0])
-            if len(key) == 1:
-                return arr
-            if len(key) == 2:
-                return self._index_array(arr, time_key=key[1], has_time=True)
-            return self._index_array(
-                arr, time_key=key[1], sym_key=key[2], has_time=True, has_sym=True
-            )
-        raise KeyError(
-            "Panel 下标格式必须为 panel[col]、panel[col, time] 或 panel[col, time, symbol]。"
+        return _dispatch_getitem(
+            key,
+            self._get_array,
+            self.symbol_to_idx,
+            self.n_symbols,
+            "Panel",
+            error_msg="Panel 下标格式必须为 panel[col]、panel[col, time] 或 panel[col, time, symbol]。",
         )
 
     def _clone(self, **overrides: Any) -> "Panel":
@@ -504,7 +565,8 @@ class Panel:
             "high": self.high,
             "low": self.low,
             "close": self.close,
-            "adj_factors": self.adj_factors,
+            "adj_factors": None,
+            "_precomputed_adj_factors": self.adj_factors if self.has_adj else None,
             "_precomputed_adj": (
                 (self.adj_open, self.adj_high, self.adj_low, self.adj_close)
                 if self.has_adj
@@ -516,6 +578,7 @@ class Panel:
             "can_sell": self.can_sell,
             "benchmark": self.benchmark,
             "extra": dict(self.extra),
+            "matrix": dict(self.matrix) or None,
             "events": dict(self.events) or None,
             "fields": dict(self.fields) or None,
             "_ffill_close": self.ffill_close,
@@ -523,10 +586,11 @@ class Panel:
         kwargs.update(overrides)
         return Panel(**kwargs)
 
-    def slice(self, end: int, start: int = 0) -> "Panel":
+    def slice(self, end: int, *, start: int = 0) -> "Panel":
         """
         沿时间轴零拷贝截取子面板 [start:end]，供防未来截断自检与区间切片使用。
-        同步截断 extra 与 events，保证严格零未来泄漏。
+        `start` 强制关键字，防止与 Python `[start:end]` 位置顺序混淆。
+        同步截断 extra、matrix 与 events，保证严格零未来泄漏。
         """
         if not (0 <= start < end <= self.n_steps):
             raise ValueError(
@@ -534,6 +598,7 @@ class Panel:
             )
         sl = slice(start, end)
         extra_sliced = {k: v[sl] for k, v in self.extra.items()}
+        matrix_sliced = {k: m.slice(end, start=start) for k, m in self.matrix.items()}
         events_sliced = {k: ev.slice(end, start=start) for k, ev in self.events.items()}
         ffill_sliced = self.ffill_close[sl] if start == 0 else None
         adj_factors_sliced = self.adj_factors[sl] if self.adj_factors is not None else None
@@ -549,7 +614,8 @@ class Panel:
             high=self.high[sl],
             low=self.low[sl],
             close=self.close[sl],
-            adj_factors=adj_factors_sliced,
+            adj_factors=None,
+            _precomputed_adj_factors=adj_factors_sliced,
             _precomputed_adj=precomputed_adj,
             volume=self.volume[sl] if self.volume is not None else None,
             amount=self.amount[sl] if self.amount is not None else None,
@@ -557,6 +623,7 @@ class Panel:
             can_sell=self.can_sell[sl],
             benchmark=self.benchmark[sl] if self.benchmark is not None else None,
             extra=extra_sliced,
+            matrix=matrix_sliced or None,
             events=events_sliced or None,
             _ffill_close=ffill_sliced,
         )
@@ -565,7 +632,7 @@ class Panel:
         """返回零拷贝全只读视图 Panel（所有底层数组、字典与事件/属性表均禁止原地修改）"""
         ro = object.__new__(Panel)
         ro.dates = _readonly_array_view(self.dates)
-        ro.symbols = list(self.symbols)
+        ro.symbols = tuple(self.symbols)
         ro.symbol_to_idx = MappingProxyType(dict(self.symbol_to_idx))
         ro.shape = self.shape
         ro.n_steps = self.n_steps
@@ -600,6 +667,7 @@ class Panel:
         ro.ffill_close = _readonly_array_view(self.ffill_close)
         ro.benchmark = _readonly_array_view(self.benchmark) if self.benchmark is not None else None
         ro.extra = MappingProxyType({k: _readonly_array_view(v) for k, v in self.extra.items()})
+        ro.matrix = MappingProxyType({k: m.readonly_view() for k, m in self.matrix.items()})
         ro.events = MappingProxyType({k: ev.readonly_view() for k, ev in self.events.items()})
         ro.fields = MappingProxyType({k: fd.readonly_view() for k, fd in self.fields.items()})
         ro._is_tradable_cache = None
@@ -628,16 +696,13 @@ class Panel:
         adj_tz: str = "UTC",
         benchmark: Optional[Any] = None,
         extra: Optional[Dict[str, Any]] = None,
-        events: Optional[Dict[str, Union[EventTable, pl.DataFrame, pl.LazyFrame]]] = None,
-        fields: Optional[Dict[str, Union[FieldTable, pl.DataFrame, pl.LazyFrame]]] = None,
-        event_align_by: Literal["exact", "day"] = "exact",
-        event_tz: str = "UTC",
         can_buy: Optional[np.ndarray] = None,
         can_sell: Optional[np.ndarray] = None,
         is_tradable: Optional[np.ndarray] = None,
     ) -> "Panel":
         """
-        从 cq.data.MatrixData（或遵循 dates/symbols/arrays 鸭子协议的对象）零拷贝构建 Panel。
+        从 cq.data.MatrixData（或遵循 dates/symbols/arrays 鸭子协议的对象）零拷贝构建主矩阵 Panel。
+        平行数据源（matrix / events / fields）统一通过 `.add_matrix()` / `.add_event()` / `.add_field()` 链式挂载。
 
         支持三种正向复权模式（零除法反推）：
         1. `adj_factors`：传入 `cq.data.AdjustmentFactors`、稀疏复权因子事件表 (`DataFrame`/`LazyFrame`)
@@ -694,17 +759,17 @@ class Panel:
             else:
                 bench_arr = np.asarray(benchmark, dtype=np.float64)
 
-        # 解析 extra（支持直接传 NumPy 数组或单字段 MatrixData）
+        # 解析 extra（严格仅接受与主矩阵同池的 (T, N) 或全局 (T,) 数组，或同标的池单字段 MatrixData）
         parsed_extra: Dict[str, np.ndarray] = {}
         if extra:
             for key, val in extra.items():
                 if _is_matrix_data_like(val):
-                    _validate_matrix_alignment(base_dates, base_symbols, val, f"extra['{key}']")
                     if len(val.arrays) != 1:
                         raise ValueError(
                             f"extra['{key}'] 为多字段 MatrixData ({list(val.arrays.keys())})，"
                             f"请显式传入单个数组如 mat['field']。"
                         )
+                    _validate_matrix_alignment(base_dates, base_symbols, val, f"extra['{key}']")
                     parsed_extra[key] = next(iter(val.arrays.values()))
                 else:
                     parsed_extra[key] = np.asarray(val)
@@ -734,10 +799,6 @@ class Panel:
             is_tradable=is_tradable,
             benchmark=bench_arr,
             extra=parsed_extra or None,
-            events=events,
-            fields=fields,
-            event_align_by=event_align_by,
-            event_tz=event_tz,
         )
 
     @classmethod
@@ -751,66 +812,23 @@ class Panel:
         adj_tz: str = "UTC",
         extra_cols: Optional[Sequence[str]] = None,
         benchmark: Optional[np.ndarray] = None,
-        events: Optional[Dict[str, Union[EventTable, pl.DataFrame, pl.LazyFrame]]] = None,
-        fields: Optional[Dict[str, Union[FieldTable, pl.DataFrame, pl.LazyFrame]]] = None,
-        event_align_by: Literal["exact", "day"] = "exact",
-        event_tz: str = "UTC",
         can_buy: Optional[np.ndarray] = None,
         can_sell: Optional[np.ndarray] = None,
         is_tradable: Optional[np.ndarray] = None,
     ) -> "Panel":
         """
-        从 Polars DataFrame / LazyFrame 单趟构建 Panel（便于独立脚本与单元测试）。
+        从 Polars DataFrame / LazyFrame 单趟构建主矩阵 Panel（便于独立脚本与单元测试）。
+        平行数据源（matrix / events / fields）统一通过 `.add_matrix()` / `.add_event()` / `.add_field()` 链式挂载。
         """
         df = _collect_polars_df(df, "df")
         if df.is_empty():
             raise ValueError("无法从空 DataFrame 构建 Panel。")
 
-        if "symbol" not in df.columns:
-            raise ValueError("DataFrame 缺失必需列: 'symbol'")
-        if df["symbol"].null_count() > 0:
-            raise ValueError("DataFrame 的 'symbol' 列包含 null 值。")
         missing_ohlc = [c for c in REQUIRED_OHLC_FIELDS if c not in df.columns]
         if missing_ohlc:
             raise ValueError(f"DataFrame 缺失必需的 OHLC 列: {missing_ohlc}")
 
-        ts_series = extract_timestamps_series(df)
-        if ts_series.null_count() > 0:
-            raise ValueError("DataFrame 的时间列包含 null 值。")
-        df_std = df.with_columns(
-            pl.col("symbol").cast(pl.String),
-            ts_series.alias("_std_ts"),
-        )
-
-        dates = (
-            df_std.select("_std_ts")
-            .unique()
-            .sort("_std_ts")["_std_ts"]
-            .to_numpy()
-            .astype(np.int64)
-        )
-        symbols = df_std.select("symbol").unique().sort("symbol")["symbol"].to_list()
-        n_steps, n_symbols = len(dates), len(symbols)
-
-        sym_map = pl.DataFrame(
-            {"symbol": symbols, "_s_idx": np.arange(n_symbols, dtype=np.int32)}
-        )
-        # 显式 maintain_order="left" 保证与 df_std 行序严格一致，防止多线程 hash join 重排错位
-        mapped = df_std.select(["symbol", "_std_ts"]).join(
-            sym_map, on="symbol", how="left", maintain_order="left"
-        )
-        s_idx = mapped["_s_idx"].to_numpy().astype(np.int64)
-        t_idx = np.searchsorted(dates, mapped["_std_ts"].to_numpy().astype(np.int64))
-        flat_idx = t_idx * n_symbols + s_idx
-
-        if _has_duplicate_flat_idx(flat_idx, n_steps * n_symbols):
-            raise ValueError("DataFrame 存在重复的 (timestamp, symbol) 记录，禁止静默覆盖。")
-
-        def _fill(col_name: str) -> np.ndarray:
-            mat = np.full((n_steps, n_symbols), np.nan, dtype=np.float64)
-            vals = df_std[col_name].cast(pl.Float64).to_numpy()
-            mat.ravel()[flat_idx] = vals
-            return mat
+        dates, symbols, df_std, _fill = _pivot_long_df(df, "DataFrame")
 
         open_mat = _fill("open")
         high_mat = _fill("high")
@@ -843,9 +861,9 @@ class Panel:
             for col in extra_cols:
                 if col not in df_std.columns:
                     raise ValueError(f"指定的 extra 列 '{col}' 不存在。")
-                if not df_std[col].dtype.is_numeric():
+                if not (df_std[col].dtype.is_numeric() or df_std[col].dtype == pl.Boolean):
                     raise ValueError(
-                        f"extra 列 '{col}' 为非数值类型 ({df_std[col].dtype})，无法构建数值矩阵。"
+                        f"extra 列 '{col}' 为非数值/布尔类型 ({df_std[col].dtype})，无法构建矩阵。"
                     )
                 extra_dict[col] = _fill(col)
 
@@ -867,10 +885,6 @@ class Panel:
             is_tradable=is_tradable,
             benchmark=benchmark,
             extra=extra_dict or None,
-            events=events,
-            fields=fields,
-            event_align_by=event_align_by,
-            event_tz=event_tz,
         )
 
     def matrix_to_frame(
@@ -890,45 +904,23 @@ class Panel:
         支持稀疏过滤（`drop_nan=True` 剔除全列均为 NaN 的单元格；`drop_zero=True` 剔除全列均为 0 的单元格）
         与浮点精度降维（`float_dtype="float32"` 可将大规模因子 Parquet 体积再缩减 ~50%）。
         """
-        if float_dtype not in ("float32", "float64"):
-            raise ValueError(
-                f"float_dtype 必须为 'float32' 或 'float64'，实际为 {float_dtype!r}。"
-            )
         if isinstance(matrices, Mapping):
             if not matrices:
                 raise ValueError("matrices 字典不能为空。")
-            items: Dict[str, np.ndarray] = {}
-            for col_name, mat in matrices.items():
+            items: Mapping[str, np.ndarray] = matrices
+            for col_name in items:
                 if not isinstance(col_name, str) or not col_name.strip():
                     raise ValueError(f"列名必须为非空字符串，实际为 {col_name!r}。")
                 if col_name in ("timestamp", "datetime", "symbol"):
                     raise ValueError(f"列名不能与内置坐标列重名: {col_name!r}。")
-                arr = np.asarray(mat)
-                if arr.ndim != 2 or arr.shape != self.shape:
-                    raise ValueError(
-                        f"矩阵 '{col_name}' 形状必须等于 Panel 形状 {self.shape}，实际为 {arr.shape}。"
-                    )
-                if not is_real_numeric_or_bool(arr.dtype):
-                    raise TypeError(
-                        f"矩阵 '{col_name}' 必须为实数数值或布尔类型，实际 dtype={arr.dtype}。"
-                    )
-                items[col_name] = arr
         else:
             if not isinstance(name, str) or not name.strip():
                 raise ValueError(f"name 必须为非空字符串，实际为 {name!r}。")
             if name in ("timestamp", "datetime", "symbol"):
                 raise ValueError(f"name 不能与内置坐标列重名: {name!r}。")
-            arr = np.asarray(matrices)
-            if arr.ndim != 2 or arr.shape != self.shape:
-                raise ValueError(
-                    f"矩阵形状必须等于 Panel 形状 {self.shape}，实际为 {arr.shape}。"
-                )
-            if not is_real_numeric_or_bool(arr.dtype):
-                raise TypeError(
-                    f"矩阵必须为实数数值或布尔类型，实际 dtype={arr.dtype}。"
-                )
-            items = {name: arr}
+            items = {name: matrices}
 
+        # 形状、实数/布尔 dtype 与 float_dtype 校验单点收敛于 matrix_dict_to_frame（SSOT）
         return matrix_dict_to_frame(
             self.dates,
             self.symbols,
@@ -944,5 +936,6 @@ class Panel:
             f"<Panel: T={self.n_steps}, N={self.n_symbols}, "
             f"adj={self.has_adj}, benchmark={self.benchmark is not None}, "
             f"extra={list(self.extra.keys())}, "
+            f"matrix={list(self.matrix.keys())}, "
             f"events={list(self.events.keys())}, fields={list(self.fields.keys())}>"
         )

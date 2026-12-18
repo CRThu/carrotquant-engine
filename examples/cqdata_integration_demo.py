@@ -52,8 +52,7 @@ def main() -> None:
         raw=m_raw,
         adj_factors=factors,
         benchmark=m_bench,
-        fields={"industry": df_ind},
-    )
+    ).add_field("industry", df_ind)
     can_buy, can_sell = cqe.infer_limit_masks(
         panel,
         limit_pct=lambda s: 0.298 if s.startswith("bj.") else (

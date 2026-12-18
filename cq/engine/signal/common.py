@@ -11,7 +11,8 @@ from typing import Callable, List, Literal, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from cq.engine.context import _BaseStepContext
-from cq.engine.panel import Panel, is_real_numeric_or_bool
+from cq.engine.panel import Panel
+from cq.engine.panel_ops import is_real_numeric_or_bool
 from cq.engine.time_utils import validate_tz
 
 
@@ -101,7 +102,7 @@ class SignalContext(_BaseStepContext):
         self._emitted: bool = False
 
     def _advance(self, step: int, out_row: np.ndarray) -> None:
-        self._step = step
+        self._set_step(step)
         self._out_row = out_row
         self._emitted = False
 

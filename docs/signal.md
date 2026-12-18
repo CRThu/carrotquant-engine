@@ -72,8 +72,7 @@ sig = generate_signal(breakout_with_cooldown, panel, default_value=0.0)
 | `volume` / `amount` | `(t+1, N)` 只读或 `None` | 可选量额视图 |
 | `can_buy` / `can_sell` | `(t+1, N)` bool 只读 | 非对称可交易掩码 |
 | `ctx[col]` / `ctx[col, time]` / `ctx[col, time, sym]` | `ndarray` 只读或标量 | 统一索引内置列与 `extra`（如 `ctx["pe", -1]`、`ctx["adj_close", -20:, "sh.600000"]`） |
-| `event(name, symbol=None)` / `event_history(name)` | `dict` 或 `list[dict]` / `EventTable` | 读取 `Panel.events`（`event_history` 同步截断 `.df`，严守防未来） |
-| `field(name)` | `FieldTable` | 读取 `Panel.fields`（支持 `.df` 与 `.query(**conds)` 正/反查） |
+| `matrix` / `events` / `fields` | 只读 `Mapping` 代理 | 与 `Panel` 完全对称：`ctx.matrix["us"]["close", -1]`、`ctx.events["macro"].at(-1)`（自动 `[:step+1]` 截断只读，支持 `.df` / `.query()`）、`ctx.fields["ind"]` |
 | `emit(symbol, value)` / `emit_all(vec)` | `None` | 原地写入当前 bar 信号（与直接 `return` 数组二选一，禁止同一步混用） |
 
 ---

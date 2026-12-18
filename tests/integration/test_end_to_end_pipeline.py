@@ -91,13 +91,15 @@ def _build_full_pipeline_panel(n_steps: int = 90, seed: int = 2026) -> cqe.Panel
         "industry": ["银行", "银行", "银行", "科技", "科技", "制造"],
     })
 
-    panel = cqe.Panel.from_matrix(
-        raw=m_raw,
-        adj_factors=adj_factor,
-        benchmark=m_bench,
-        extra={"pe": pe, "is_st": is_st},
-        events={"lhb": ev_df},
-        fields={"info": fld_df},
+    panel = (
+        cqe.Panel.from_matrix(
+            raw=m_raw,
+            adj_factors=adj_factor,
+            benchmark=m_bench,
+            extra={"pe": pe, "is_st": is_st},
+        )
+        .add_event("lhb", ev_df)
+        .add_field("info", fld_df)
     )
 
     # 动态幅度表：主板 10% / 主板 ST 5% / 双创 20% / 北交所 30% / 新股前 3 日无限制
@@ -161,7 +163,7 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
         out = np.zeros(ctx.n_symbols, dtype=np.float64)
         if ctx.step >= 5:
             prev_high = np.nanmax(ctx.adj_high[-6:-1], axis=0)
-            non_bank = ~ctx.field("info").mask("industry", "银行")
+            non_bank = ~ctx.fields["info"].mask("industry", "银行")
             hit = (ctx.adj_close[-1] > prev_high) & (non_bank | (ctx["pe", -1] < 30.0))
             out[hit] = 1.0
         return out
@@ -419,23 +421,23 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
     ev_df = pl.DataFrame(ev_rows)
     fld_df = pl.DataFrame({"symbol": symbols, "sector": ["金融", "金融", "科技", "科技"]})
 
-    panel = cqe.Panel.from_df(
-        kline_lf,
-        benchmark=bench,
-        events={"lhb": ev_df},
-        fields={"info": fld_df},
-        event_align_by="day",
-        event_tz="Asia/Shanghai",
+    panel = (
+        cqe.Panel.from_df(
+            kline_lf,
+            benchmark=bench,
+        )
+        .add_event("lhb", ev_df, align_by="day", tz="Asia/Shanghai")
+        .add_field("info", fld_df)
     )
     assert panel.shape == (n_steps, len(symbols))
 
-    # 1. EventTable 在 generate_signal 中消费（ctx.event + ctx.event_history 防未来切片），产出离散触发信号
+    # 1. EventTable 在 generate_signal 中消费（ctx.events['lhb'] 自动 [:step+1] 截断防未来），产出离散触发信号
     sym_to_idx = {s: i for i, s in enumerate(symbols)}
 
     def event_trigger_fn(ctx: cqe.SignalContext) -> np.ndarray:
         out = np.zeros(ctx.n_symbols, dtype=np.float64)
-        cur_events = ctx.event("lhb")
-        hist_tbl = ctx.event_history("lhb")
+        hist_tbl = ctx.events["lhb"]
+        cur_events = hist_tbl.at(-1)
         assert hist_tbl.df.height >= sum(len(v) for v in cur_events.values())
         for sym, recs in cur_events.items():
             if any(float(r["net_buy"]) > 1.0e7 for r in recs):
@@ -458,7 +460,7 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
     seen_event_steps: List[int] = []
 
     def event_strat(ctx: cqe.BarContext) -> None:
-        if ctx.event("lhb"):
+        if ctx.events["lhb"].at(-1):
             seen_event_steps.append(ctx.step)
         ctx.order_target_weights(weights[ctx.step])
 

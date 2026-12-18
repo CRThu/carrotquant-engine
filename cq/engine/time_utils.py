@@ -6,6 +6,7 @@
 """
 
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Any
 import numpy as np
 import polars as pl
@@ -116,6 +117,63 @@ def validate_tz(tz: str) -> None:
         pl.Series([0], dtype=pl.Int64).cast(pl.Datetime("ms", time_zone="UTC")).dt.convert_time_zone(tz)
     except Exception as exc:
         raise ValueError(f"无效的 IANA 时区名称 '{tz}': {exc}") from exc
+
+
+_OFFSET_PATTERN = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*(ms|s|m|h|d)\s*$")
+_OFFSET_UNIT_MS: dict[str, int] = {
+    "ms": 1,
+    "s": 1_000,
+    "m": 60_000,
+    "h": 3_600_000,
+    "d": MS_PER_DAY,
+}
+
+
+def parse_offset_ms(offset: Any) -> int:
+    """
+    将时间偏移量（int/float 毫秒、timedelta 或 '16h'/'1m'/'-30m'/'1d' 等字符串）解析为整毫秒。
+    拒绝布尔值、非有限数及未知单位（Fail-Fast）。
+    """
+    if offset is None:
+        return 0
+    if isinstance(offset, bool):
+        raise TypeError(f"offset 不支持布尔值: {offset!r}")
+    if isinstance(offset, (int, np.integer)):
+        return int(offset)
+    if isinstance(offset, (float, np.floating)):
+        fval = float(offset)
+        if not np.isfinite(fval):
+            raise ValueError(f"offset 必须为有限数，实际为: {offset!r}")
+        return int(round(fval))
+    if isinstance(offset, timedelta):
+        return int(round(offset.total_seconds() * 1000.0))
+    if isinstance(offset, str):
+        m = _OFFSET_PATTERN.match(offset)
+        if m is None:
+            raise ValueError(
+                f"无法解析时间偏移 '{offset}'，支持格式如 '16h'、'1m'、'-30m'、'500ms'、'1d'。"
+            )
+        val = float(m.group(1))
+        unit = m.group(2)
+        return int(round(val * _OFFSET_UNIT_MS[unit]))
+    raise TypeError(
+        f"offset 必须为 int/float/timedelta/str/None，实际为: {type(offset).__name__}"
+    )
+
+
+def shift_timestamps_ms(ts_ms: np.ndarray, offset: Any = 0) -> np.ndarray:
+    """
+    按指定偏移量平移 UTC 0 毫秒时间戳数组。
+    `offset` 支持 `int/float` 毫秒、`timedelta` 或 `'3h'`/`'+3h'`/`'-1m'` 字符串。
+    """
+    raw = np.asarray(ts_ms)
+    if not np.issubdtype(raw.dtype, np.integer):
+        raise TypeError(f"ts_ms 必须为整型时间戳数组，实际 dtype={raw.dtype}")
+    arr = np.ascontiguousarray(raw, dtype=np.int64)
+    offset_ms = parse_offset_ms(offset)
+    if offset_ms == 0 or arr.size == 0:
+        return arr
+    return np.ascontiguousarray(arr + offset_ms, dtype=np.int64)
 
 
 def ts_array_to_iso_series(

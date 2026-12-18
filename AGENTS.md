@@ -13,8 +13,9 @@ cq/engine/
 ├── time_utils.py        # UTC 0 毫秒时间戳解析、向量化格式化、显式 freq 年化映射与 Polars Series 提取
 ├── config.py            # 统一配置中心 (BacktestConfig / MetricsConfig / ReportConfig / EngineConfig，JSON/YAML 读写)
 ├── tables.py            # EventTable (1:N 离散事件) 与 FieldTable (静态属性/分类)
-├── panel_ops.py         # Panel 纯数组辅助、复权前向填充、infer_limit_masks 与 matrix_dict_to_frame
-├── panel.py             # Panel 统一数据面板 (raw/adj 双视图、adj_factors、can_buy/can_sell、ffill_close)
+├── panel_ops.py         # 纯数组辅助、共享索引分发、复权前向填充、infer_limit_masks、matrix_dict_to_frame 与内部 _align_asof
+├── matrix.py            # Matrix 平行二维对齐矩阵容器 (T, M)、Polars 长表透视与多源 asof 归一化
+├── panel.py             # Panel 统一数据面板 (raw/adj 双视图、adj_factors、can_buy/can_sell、ffill_close、不可变 add_* 链式挂载)
 ├── context.py           # _BaseStepContext 共享 [:step+1] 只读隔离基类
 ├── guard.py             # LookaheadBiasError 与 check_lookahead 截断前缀防未来校验
 ├── signal/              # 信号生成与评估包 (__init__, common: SignalContext/generate_signal, factor: FactorResult/analyze_factor, trigger: TriggerResult/analyze_triggers)
@@ -29,7 +30,7 @@ cq/engine/
 ```
 
 严格单向依赖：
-`time_utils -> config`，`time_utils -> tables -> panel -> context -> signal/{common, factor, trigger} / strategy`，`panel -> guard`，`config + panel -> kernel -> weights / strategy`，`config + kernel -> metrics -> report/backtest`，`signal/factor -> report/factor`，`signal/trigger -> report/trigger`，`config + report/common + report/svg <- report/{backtest, factor, trigger}`，`signal / weights / strategy / metrics / report -> api -> __init__`。
+`time_utils -> config`，`time_utils -> tables` 与 `time_utils -> panel_ops`，`tables + panel_ops -> matrix -> panel -> context -> signal/{common, factor, trigger} / strategy`，`panel -> guard`，`config + panel -> kernel -> weights / strategy`，`config + kernel -> metrics -> report/backtest`，`signal/factor -> report/factor`，`signal/trigger -> report/trigger`，`config + report/common + report/svg <- report/{backtest, factor, trigger}`，`signal / weights / strategy / metrics / report -> api -> __init__`。
 
 ## 3. 核心架构不变量
 1. **防未来函数双轨护城河**：

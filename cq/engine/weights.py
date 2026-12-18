@@ -12,15 +12,16 @@
 from typing import Optional
 import numpy as np
 
+from cq.engine.config import BacktestConfig
 from cq.engine.kernel import (
-    BacktestConfig,
-    BacktestResult,
     _EMPTY_2D,
     _validate_and_normalize_weights_jit,
     resolve_backtest_config,
     run_weights_jit,
 )
-from cq.engine.panel import Panel, is_real_numeric_or_bool
+from cq.engine.panel import Panel
+from cq.engine.panel_ops import is_real_numeric_or_bool
+from cq.engine.result import BacktestResult
 from cq.engine.time_utils import timestamps_to_day_keys
 
 

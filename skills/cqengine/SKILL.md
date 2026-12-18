@@ -41,15 +41,19 @@ m_bench = cq.data.timeseries.matrix(
 df_lhb = cq.data.events.read(market="ashare", domain="dragon_tiger", start_date="2023-01-01", end_date="2024-12-31")
 df_ind = cq.data.fields.read(market="ashare", domain="industry", source="baostock")
 
-panel = cqe.Panel.from_matrix(
-    raw=m_raw,
-    adj_factors=factors,         # 支持 AdjustmentFactors / 稀疏事件表 DataFrame / (T, N) 矩阵；或日线+ adj_from_pre_close=True
-    adj_tz="Asia/Shanghai",      # 稀疏事件表按自然日对齐的时区（默认 "UTC"）
-    benchmark=m_bench,
-    events={"lhb": df_lhb},
-    fields={"industry": df_ind},
-    event_align_by="day",        # 日线事件含盘中/盘后时间戳时用 "day"（默认 "exact"）
-    event_tz="Asia/Shanghai",
+panel = (
+    cqe.Panel.from_matrix(
+        raw=m_raw,
+        adj_factors=factors,         # 支持 AdjustmentFactors / 稀疏事件表 DataFrame / (T, N) 矩阵；或日线+ adj_from_pre_close=True
+        adj_tz="Asia/Shanghai",      # 稀疏事件表按自然日对齐的时区（默认 "UTC"）
+        benchmark=m_bench,
+    )
+    # 平行数据源统一经不可变 add_* 链式挂载（返回新 Panel，不修改原对象；默认 filter_symbols=False 保留跨市场/全局事件）
+    # 仅在入库时间戳 != 真实可用时刻时传 offset（Yahoo/FRED 传 "16h" 的前提是 source.dates 已为美东 00:00 对应 UTC 毫秒；负 offset 不会被 check_lookahead 捕获）
+    # .add_matrix("us", m_us, offset="16h")
+    # .add_matrix("us_rate", fred_df, offset="16h")  # 无 symbol 列自动 M=1
+    .add_event("lhb", df_lhb, align_by="day", tz="Asia/Shanghai", filter_symbols=True)  # "asof" 支持 offset="3h"（早于 dates[0] 的事件会挂到 step=0）
+    .add_field("industry", df_ind)
 )
 # 独立脚本/内存构造可直接用：panel = cqe.Panel.from_df(df, adj_factor_col="adj_factor")
 can_buy, can_sell = cqe.infer_limit_masks(
@@ -71,9 +75,12 @@ eng_cfg = cqe.EngineConfig.from_file("configs/exp.yaml")  # 或直接默认构�
   - `panel.close` / `panel.adj_close`（未传 `adj_factors` 且未开启 `adj_from_pre_close` 时零拷贝共享 `close`，`panel.has_adj=False`）
   - `panel["adj_close"]`、`panel["pe"]`、`panel["adj_close", -20:, "sh.600000"]`、`panel.matrix_to_frame({"alpha": score})`
   - 在 `SignalContext` / `BarContext` 中，所有行情、掩码与 `extra` 均为截至当前步 `[:step+1]` 的零拷贝只读视图：`ctx.close[-1]`、`ctx.adj_close[-20:]`、`ctx["pe", -1]`、`ctx["adj_close", -20:, "sh.600000"]`。
-- **表格模态 (`FieldTable` / `EventTable`)**：
-  - 正/反查返回标准 `pl.DataFrame`：`ft.query(symbol="sh.600000")["industry"]`、`ft.query(industry="银行")["symbol"]`；`ctx.event_history(name).df` 严格截断至 `[:step+1]`。
-  - 向量化对齐：`ft.mask("industry", ["银行", "非银"])`、`ft.labels("industry")`、`et.to_mask(where=...)`、`et.to_matrix("net_buy", agg="sum")`。
+- **平行容器（`Panel` 与 `Context` 100% 对称 `[]` 下标）**：
+  - `Matrix`（严守二维 `(T, M)`）：`panel.matrix["us"]["close", -20:, "us.aapl"]` ↔ `ctx.matrix["us"]["close", -1]`（`[:step+1]` 只读）。
+  - `EventTable`：`panel.events["lhb"].at(-1)` ↔ `ctx.events["lhb"].at(-1)` / `.at_symbol(-1, sym)` / `.df` / `.query()`（`ctx` 自动 `[:step+1]` 截断只读）。
+  - `FieldTable`：`ft.query(symbol="sh.600000")["industry"]`、`ft.query(industry="银行")["symbol"]`、`ft.mask("industry", ["银行", "非银"])`、`ft.labels("industry")`（`ctx.fields["industry"]` 只读）。
+  - 向量化事件对齐：`et.to_mask(where=...)`、`et.to_matrix("net_buy", agg="sum")`。
+  - 时间切片统一为 `slice(end, *, start=0)`（`start` 强制关键字，防位置误传）。
 
 ---
 

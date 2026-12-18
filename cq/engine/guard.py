@@ -9,7 +9,8 @@
 from typing import Callable
 import numpy as np
 
-from cq.engine.panel import Panel, is_real_numeric_or_bool
+from cq.engine.panel import Panel
+from cq.engine.panel_ops import is_real_numeric_or_bool
 
 
 class LookaheadBiasError(ValueError):
@@ -127,7 +128,8 @@ def check_lookahead(
         cutoffs = sorted(cutoff_set)
 
     for cutoff in cutoffs:
-        sub_panel = ro_panel.slice(cutoff).readonly_view()
+        # 始终从原始未暴露给回调的 panel 切片，防止回调重绑 ro_panel 属性或篡改 symbols 列表绕过检验
+        sub_panel = panel.slice(cutoff).readonly_view()
         trunc_out = _as_numeric_2d(
             fn(sub_panel),
             (cutoff, panel.n_symbols),

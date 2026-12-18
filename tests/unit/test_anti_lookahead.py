@@ -36,17 +36,25 @@ def _build_base_panel(n_steps: int = 30, n_symbols: int = 4, seed: int = 7) -> c
         ev_sym.append("s1")
         ev_sc.append(2.0)
     ev = pl.DataFrame({"timestamp": ev_ts, "symbol": ev_sym, "score": ev_sc})
-    return cqe.Panel(
-        dates=dates,
-        symbols=symbols,
-        open=open_,
-        high=high,
-        low=low,
-        close=close,
-        adj_factors=adj_factors,
-        volume=vol,
-        extra={"alpha": feat},
-        events={"ev": ev},
+    return (
+        cqe.Panel(
+            dates=dates,
+            symbols=symbols,
+            open=open_,
+            high=high,
+            low=low,
+            close=close,
+            adj_factors=adj_factors,
+            volume=vol,
+            extra={"alpha": feat},
+        )
+        .add_event("ev", ev)
+        .add_matrix(
+            "us",
+            {"close": rng.uniform(100.0, 200.0, size=(n_steps, 2))},
+            source_dates=dates,
+            symbols=["AAPL", "MSFT"],
+        )
     )
 
 
@@ -74,6 +82,10 @@ def _corrupt_future(panel: cqe.Panel, t_cut: int) -> cqe.Panel:
     can_sell[t_cut + 1 :] = False
     alpha[t_cut + 1 :] = -9999.0
 
+    # 同步扰动 t_cut 之后的平行矩阵
+    us_close = panel.matrix["us"]["close"].copy()
+    us_close[t_cut + 1 :] = -88888.0
+
     # 同步扰动 t_cut 之后的未来事件表
     ev_chaos = pl.DataFrame({
         "timestamp": [int(panel.dates[min(5, panel.n_steps - 1)]), int(panel.dates[panel.n_steps - 1])],
@@ -81,19 +93,22 @@ def _corrupt_future(panel: cqe.Panel, t_cut: int) -> cqe.Panel:
         "score": [1.0, 9999.0],
     })
 
-    return cqe.Panel(
-        dates=panel.dates,
-        symbols=panel.symbols,
-        open=open_,
-        high=high_,
-        low=low_,
-        close=close_,
-        adj_factors=adj_f,
-        volume=vol_,
-        can_buy=can_buy,
-        can_sell=can_sell,
-        extra={"alpha": alpha},
-        events={"ev": ev_chaos},
+    return (
+        cqe.Panel(
+            dates=panel.dates,
+            symbols=panel.symbols,
+            open=open_,
+            high=high_,
+            low=low_,
+            close=close_,
+            adj_factors=adj_f,
+            volume=vol_,
+            can_buy=can_buy,
+            can_sell=can_sell,
+            extra={"alpha": alpha},
+        )
+        .add_event("ev", ev_chaos)
+        .add_matrix("us", {"close": us_close}, source_dates=panel.dates, symbols=["AAPL", "MSFT"])
     )
 
 
@@ -104,13 +119,14 @@ def test_strategy_chaos_anti_lookahead(matching_mode: str):
     chaos_panel = _corrupt_future(panel, t_cut)
 
     def strat(ctx: cqe.BarContext) -> None:
-        # 使用历史均值 + extra + event 驱动调仓
+        # 使用历史均值 + extra + matrix + event 驱动调仓
         if ctx.step < 3:
             return
         hist = ctx.adj_close[-3:]
         mom = hist[-1] / hist[0] - 1.0
         alpha = ctx["alpha", -1]
-        score = mom + 0.1 * alpha
+        us_bias = 0.001 * float(np.mean(ctx.matrix["us"]["close", -1]))
+        score = mom + 0.1 * alpha + us_bias
         best = int(np.argmax(score))
         for i in range(ctx.n_symbols):
             ctx.order_target_percent(i, 0.8 if i == best else 0.0)
@@ -228,7 +244,7 @@ def test_bar_context_readonly_and_event_boundary_isolation():
 
         # 验证事件历史（含 .df）在 step < 20 时绝不可见 step=20 的未来事件
         if ctx.step < 20:
-            ev_hist = ctx.event_history("ev")
+            ev_hist = ctx.events["ev"]
             assert ev_hist.n_steps == ctx.step + 1
             assert ev_hist.query(symbol="s1").is_empty()
             for s in range(ev_hist.n_steps):
@@ -246,7 +262,7 @@ def test_generate_signal_chaos_anti_lookahead():
     def sig_fn(ctx: cqe.SignalContext) -> np.ndarray:
         if ctx.step < 3:
             return np.full(ctx.n_symbols, np.nan)
-        ev_cnt = float(ctx.event_history("ev").df.height)
+        ev_cnt = float(ctx.events["ev"].df.height)
         return ctx.adj_close[-1] / ctx.adj_close[-4] - 1.0 + 0.01 * ctx["alpha", -1] + 0.001 * ev_cnt
 
     s_clean = cqe.generate_signal(sig_fn, panel)
@@ -289,3 +305,30 @@ def test_open_mode_suspended_ex_div_does_not_peek_intraday_close():
     assert s1.positions_history is not None and s2.positions_history is not None
     np.testing.assert_array_equal(s1.positions_history[2], s2.positions_history[2])
     assert s1.trades.equals(s2.trades)
+
+
+def test_check_lookahead_resists_ro_panel_rebind_and_events_cache_per_step():
+    """验证 check_lookahead 从原始 panel 切片，且 ctx.events 按步缓存"""
+    panel = _build_base_panel()
+
+    def sneaky_rebinder(p: cqe.Panel) -> np.ndarray:
+        last_row = p.close[-1].copy()
+        # 试图重绑属性与篡改 symbols 污染后续截断切片
+        p.close = np.tile(last_row, (p.n_steps, 1))
+        return np.tile(last_row, (p.n_steps, 1))
+
+    with pytest.raises(cqe.LookaheadBiasError):
+        cqe.check_lookahead(sneaky_rebinder, panel, sample_steps=2)
+
+    seen_objs = []
+
+    def check_cache_sig(ctx: cqe.SignalContext) -> np.ndarray:
+        e1 = ctx.events["ev"]
+        e2 = ctx.events["ev"]
+        assert e1 is e2
+        seen_objs.append(e1)
+        return np.zeros(ctx.n_symbols, dtype=np.float64)
+
+    cqe.generate_signal(check_cache_sig, panel)
+    assert len(seen_objs) == panel.n_steps
+    assert seen_objs[0] is not seen_objs[1]
