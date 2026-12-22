@@ -66,6 +66,7 @@ def _resolve_cqdata_modules() -> tuple[object, object]:
     except ImportError as exc:
         raise ImportError(
             "load_panel 需要安装可选依赖 carrotquant-data (cq.data)。"
+            "请执行: uv add 'carrotquant-engine[data]'"
         ) from exc
     return cq_data, query_mod
 

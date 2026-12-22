@@ -3,7 +3,7 @@
 ## 1. 项目定位与边界
 - `CarrotQuant Engine` (`cq.engine`) 是面向 **AI Agent 信号发掘、轻量防未来策略回测与双受众报表生成** 的研究引擎。
 - **系统边界**：
-  - 数据存储、复权、Hive 分区扫描与 2D 矩阵对齐由 `carrotquant-data` (`cq.data`) 负责；`cq.engine` 通过鸭子类型零拷贝接入 `MatrixData`，保持对 `cq.data` 零硬依赖。
+  - 数据存储、复权、Hive 分区扫描与 2D 矩阵对齐由 `carrotquant-data` (`cq.data`) 负责；`cq.engine` 通过鸭子类型零拷贝接入 `MatrixData`，核心保持对 `cq.data` 零硬依赖（可选 extra `carrotquant-engine[data]` 引入轻量纯读版 `carrotquant-data`）。
   - 实盘级限价单队列、精细撮合与融资融券计息由 `carrotquant.net` 负责；本引擎聚焦现货多头快速研究闭环。
 
 ## 2. 模块分层与单向依赖

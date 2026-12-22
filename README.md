@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **零拷贝对接 `cq.data`（零硬依赖）**：`Panel.from_matrix()` 通过鸭子类型直接零拷贝复用 `cq.data.MatrixData` 的底层 NumPy 数组，同时内置平行二维 `Matrix`、`EventTable`（1:N 离散事件）与 `FieldTable`（静态属性/行业分类），统一覆盖多源平行矩阵、事件表与属性表。
+- **零拷贝对接 `cq.data`（零硬依赖）**：`Panel.from_matrix()` 通过鸭子类型直接零拷贝复用 `cq.data.MatrixData` 的底层 NumPy 数组（可按需安装 `uv add "carrotquant-engine[data]"` 引入纯读版 `carrotquant-data`），同时内置平行二维 `Matrix`、`EventTable`（1:N 离散事件）与 `FieldTable`（静态属性/行业分类），统一覆盖多源平行矩阵、事件表与属性表。
 - **双轨防未来函数护城河**：
   - 向量化信号/权重函数：`check_lookahead(fn, panel)` 自动抽样截断前缀校验，拦截隐蔽未来函数；
   - 循环状态机/策略回调：`SignalContext` 与 `BarContext` 共享 `[:step+1]` 零拷贝只读物理切片，默认 `matching_mode="open"`（`t` 步信号 `t+1` 开盘成交）。

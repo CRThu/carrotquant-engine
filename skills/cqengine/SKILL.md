@@ -13,8 +13,8 @@ description: Lightweight, anti-lookahead quant signal discovery, dual-route back
 - `cqe.backtest.weights(weights_or_fn, panel, ...)` / `cqe.backtest.strategy(...) -> BacktestRun`（现货多头撮合回测：权重路线对称支持矩阵或函数 `fn(panel)`，函数默认 `check_lookahead=True` + `.metrics` / `.analyze(...)` 归因）
 
 - **独立研究环境安装**（`uv`）：
-  - `carrotquant-engine`: `https://github.com/CRThu/carrotquant-engine.git`
-  - `carrotquant-data`: `https://github.com/CRThu/carrotquant-data.git`
+  - 仅核心回测引擎（零 `cq.data` 依赖）：`carrotquant-engine`（`https://github.com/CRThu/carrotquant-engine.git`）
+  - 搭配本地只读 `cq.data`（推荐，`load_panel()` 所需；不含采集/Web/Living 重依赖）：`carrotquant-engine[data]`（或单独安装无 extra 的 `carrotquant-data`: `https://github.com/CRThu/carrotquant-data.git`）
 
 ---
 

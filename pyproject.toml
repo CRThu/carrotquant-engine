@@ -17,6 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+data = [
+    "carrotquant-data",
+]
 dev = [
     "bump-my-version>=1.0.0",
     "pytest>=8.0.0",
