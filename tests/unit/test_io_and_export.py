@@ -133,12 +133,13 @@ def _install_fake_cqdata(
     return base_dates, recorded
 
 
-def test_load_panel_from_yaml_and_table_override(monkeypatch):
+def test_load_panel_from_yaml_and_table_override(tmp_path: Path, monkeypatch):
     day_ms = 86_400_000
+    abs_cqdata_cfg = str((tmp_path / "cqdata.yaml").resolve())
     base_dates, calls = _install_fake_cqdata(monkeypatch, table_tz="Asia/Shanghai")
     cfg = cqe.EngineConfig(
         data=cqe.DataConfig(
-            cqdata_config="D:/QuantProd/config/cqdata.yaml",
+            cqdata_config=abs_cqdata_cfg,
             source="qmt",
             benchmark=cqe.BenchmarkConfig(
                 table="aindex.kline.1d",
@@ -158,7 +159,7 @@ def test_load_panel_from_yaml_and_table_override(monkeypatch):
     np.testing.assert_allclose(panel.benchmark, [3000.0, 3010.0, 3020.0])
 
     resolves = [c for c in calls if c[0] == "resolve"]
-    assert calls[0] == ("configure", "D:/QuantProd/config/cqdata.yaml")
+    assert calls[0] == ("configure", abs_cqdata_cfg)
     assert resolves[0][2]["source"] == "qmt"
     assert ("get_timezone", ("ashare.kline.1d.raw.qmt", "parquet")) in calls
     assert resolves[1][2]["domain"] == "adj_factor"
