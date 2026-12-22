@@ -10,6 +10,7 @@
 """
 
 import importlib
+from pathlib import Path
 from typing import Mapping, Optional, Sequence, Union
 import numpy as np
 
@@ -17,6 +18,7 @@ from cq.engine.config import (
     EngineConfig,
     _validate_engine_config,
     _validate_non_empty_str,
+    resolve_config_path,
 )
 from cq.engine.panel import Panel
 
@@ -156,7 +158,13 @@ def load_panel(
 
     eff_cqdata_cfg = config.data.cqdata_config if config is not None else None
     if eff_cqdata_cfg is not None:
-        cq_data.configure(eff_cqdata_cfg)
+        # 绝对路径保留原始字符串避免无谓分隔符改写；相对路径以配置文件目录（或 CWD）为锚点
+        resolved_cqdata_cfg = (
+            eff_cqdata_cfg
+            if Path(eff_cqdata_cfg).is_absolute()
+            else str(resolve_config_path(eff_cqdata_cfg, config._base_dir if config is not None else None))
+        )
+        cq_data.configure(resolved_cqdata_cfg)
 
     cfg_source = config.data.source if config is not None else None
     explicit_source = (

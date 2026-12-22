@@ -36,6 +36,18 @@ _VALID_EXPORT_DATA_FORMATS: Tuple[ExportDataFormat, ...] = ("csv", "json", "parq
 _T = TypeVar("_T", bound="_SerializableConfig")
 
 
+def resolve_config_path(
+    raw_path: Union[str, Path],
+    base_dir: Optional[Path] = None,
+) -> Path:
+    """将配置中的路径解析为绝对路径：绝对路径原样返回，相对路径以配置文件所在目录（或 CWD）为锚点"""
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p
+    anchor = base_dir if base_dir is not None else Path.cwd()
+    return (anchor / p).resolve()
+
+
 def _write_config_text(text: str, path: Optional[Union[str, Path]]) -> str:
     if path is not None:
         out = Path(path)
@@ -141,9 +153,11 @@ class _SerializableConfig:
     _IGNORED_META_KEYS: ClassVar[frozenset[str]] = frozenset()
 
     def to_dict(self, **extra: Any) -> Dict[str, Any]:
+        # 仅序列化对外配置字段，排除 _base_dir 等非 init 内部运行时元数据
         d: Dict[str, Any] = {
             f.name: _normalize_value(getattr(self, f.name))
             for f in dataclass_fields(self)  # type: ignore[arg-type]
+            if f.init
         }
         d.update(extra)
         return d
@@ -152,7 +166,7 @@ class _SerializableConfig:
     def from_dict(cls: Type[_T], data: Mapping[str, Any]) -> _T:
         if not isinstance(data, Mapping):
             raise TypeError(f"config 字典必须为 Mapping，实际为 {type(data).__name__}。")
-        valid_keys = {f.name for f in dataclass_fields(cls)}  # type: ignore[arg-type]
+        valid_keys = {f.name for f in dataclass_fields(cls) if f.init}  # type: ignore[arg-type]
         filtered = {k: v for k, v in data.items() if k not in cls._IGNORED_META_KEYS}
         unknown = set(filtered.keys()) - valid_keys
         if unknown:
@@ -237,7 +251,7 @@ class DataConfig(_SerializableConfig):
     def from_dict(cls, data: Mapping[str, Any]) -> "DataConfig":
         if not isinstance(data, Mapping):
             raise TypeError(f"config 字典必须为 Mapping，实际为 {type(data).__name__}。")
-        valid_keys = {f.name for f in dataclass_fields(cls)}  # type: ignore[arg-type]
+        valid_keys = {f.name for f in dataclass_fields(cls) if f.init}  # type: ignore[arg-type]
         unknown = set(data.keys()) - valid_keys
         if unknown:
             raise ValueError(f"DataConfig 包含未知配置键: {sorted(unknown)}")
@@ -330,6 +344,10 @@ class EngineConfig(_SerializableConfig):
     data: DataConfig = field(default_factory=DataConfig)
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
+    # 仅由 from_file 注入的配置文件目录锚点；不参与序列化、repr 与等价比较
+    _base_dir: Optional[Path] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         for name, expected in (
@@ -365,6 +383,14 @@ class EngineConfig(_SerializableConfig):
             else:
                 kwargs[key] = sub_cls.from_dict(raw)
         return cls(**kwargs)
+
+    @classmethod
+    def from_file(cls, path: Union[str, Path]) -> "EngineConfig":
+        # 解析配置文件绝对父目录作为内部 _base_dir，确保跨 CWD 调用行为一致
+        resolved = Path(path).resolve()
+        cfg = super().from_file(resolved)
+        object.__setattr__(cfg, "_base_dir", resolved.parent)
+        return cfg
 
 
 def _validate_engine_config(config: Optional["EngineConfig"]) -> Optional["EngineConfig"]:

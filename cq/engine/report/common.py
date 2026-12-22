@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from html import escape
 import json
 from pathlib import Path
+from string import Formatter
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
 import numpy as np
 import polars as pl
@@ -20,6 +21,7 @@ from cq.engine.config import (
     EXPORT_SUMMARY_FORMATS,
     ReportConfig,
     _validate_optional_str,
+    resolve_config_path,
 )
 from cq.engine.panel_ops import sanitize_json_value
 from cq.engine.time_utils import ts_array_to_iso_series, ts_to_iso_str
@@ -39,18 +41,71 @@ def resolve_report_config(config: Optional[ReportConfig]) -> ReportConfig:
     return config
 
 
+_ALLOWED_REPORT_DIR_VARS: Tuple[str, ...] = ("name", "type")
+_INVALID_PATH_NAME_CHARS: frozenset[str] = frozenset('<>:"|?*\0')
+
+
+def expand_report_dir_template(
+    template: str,
+    *,
+    name: Optional[str],
+    report_type: str,
+) -> str:
+    """
+    展开 `report.dir` 白名单占位符（仅支持 `{name}` / `{type}` 与 `{{` / `}}` 字面量转义）。
+    Fail-Fast：未知占位符、格式修饰符、缺失/空白 `name` 或路径穿越字符立即抛 ValueError；
+    仅在实际引用 `{name}` 时校验证明路径安全性，不影响无宏场景的自由命名。
+    """
+    parts: List[str] = []
+    for literal_text, field_name, format_spec, conversion in Formatter().parse(template):
+        parts.append(literal_text)
+        if field_name is None:
+            continue
+        if conversion is not None or format_spec:
+            raise ValueError(
+                f"report.dir 占位符 {{{field_name}}} 不支持格式修饰符或转换标志。"
+            )
+        if field_name not in _ALLOWED_REPORT_DIR_VARS:
+            raise ValueError(
+                f"report.dir 包含未知占位符 {{{field_name}}}，仅支持 {{name}} 与 {{type}}。"
+            )
+        if field_name == "type":
+            parts.append(report_type)
+            continue
+        if name is None or not name.strip():
+            raise ValueError(
+                "report.dir 引用了 {name} 占位符，但未提供有效的 name。"
+            )
+        clean_name = name.strip()
+        if (
+            clean_name in (".", "..")
+            or clean_name.endswith(".")
+            or "/" in clean_name
+            or "\\" in clean_name
+            or any(ch in _INVALID_PATH_NAME_CHARS for ch in clean_name)
+        ):
+            raise ValueError(
+                f"report.dir 引用了 {{name}}，但 name={name!r} 包含非法路径字符或目录穿越片段。"
+            )
+        parts.append(clean_name)
+    return "".join(parts)
+
+
 def resolve_export_options(
     directory: Optional[Union[str, Path]],
     config: Optional[ReportConfig],
     *,
     name: Optional[str],
     run_name: Optional[str],
+    report_type: str,
+    base_dir: Optional[Path] = None,
 ) -> Tuple[Path, ReportConfig, DataFormat, Optional[str]]:
     """
     统一解析 Run.export() 参数（DRY SSOT）：
     - `config` 接收 `ReportConfig` 或 `None`（顶层门面负责解包 `EngineConfig`）；
     - `data_format` 唯一取自 `report_cfg.data_format`；
-    - 显式 `directory` 优先；未传时直接落盘至 `report_cfg.dir`（`name` 仅作元数据与标题，不拼接子目录）。
+    - 显式 `directory` 按调用方字面路径（相对 CWD）优先，不做宏展开且不消费 `base_dir`；
+    - 未传 `directory` 时展开 `report_cfg.dir` 占位符并按 `base_dir`（配置文件目录或 CWD）解析。
     """
     effective_name = (
         _validate_optional_str(name, "name") if name is not None else run_name
@@ -61,7 +116,12 @@ def resolve_export_options(
     if directory is not None:
         out_dir = Path(directory)
     elif report_cfg.dir is not None:
-        out_dir = Path(report_cfg.dir)
+        expanded_dir = expand_report_dir_template(
+            report_cfg.dir,
+            name=effective_name,
+            report_type=report_type,
+        )
+        out_dir = resolve_config_path(expanded_dir, base_dir)
     else:
         raise ValueError(
             "未指定导出目录：请传入 directory 参数或在 ReportConfig.dir 中配置。"

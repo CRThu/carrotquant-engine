@@ -211,3 +211,34 @@ def test_config_validation_error_branches(tmp_path: Path):
 
     bt_c = cqe.BacktestConfig(initial_cash=200_000.0)
     assert cqe.EngineConfig.from_dict({"backtest": bt_c}).backtest is bt_c
+
+
+def test_engine_config_base_dir_and_path_resolution(tmp_path: Path):
+    from cq.engine.config import resolve_config_path
+
+    cfg_dir = tmp_path / "research_root" / "sub"
+    cfg_dir.mkdir(parents=True)
+    y_path = cfg_dir / "research.yaml"
+    raw_cfg = cqe.EngineConfig(
+        data=cqe.DataConfig(cqdata_config="../shared/cqdata.yaml"),
+        report=cqe.ReportConfig(dir="./report"),
+    )
+    raw_cfg.to_yaml(y_path)
+
+    loaded = cqe.load_config(y_path)
+    # _base_dir 为内部字段：不参与等价比较、repr 与序列化
+    assert loaded == raw_cfg
+    assert loaded._base_dir == cfg_dir.resolve()
+    assert "_base_dir" not in loaded.to_dict()
+    assert "_base_dir" not in loaded.to_yaml()
+    assert "_base_dir" not in repr(loaded)
+    assert raw_cfg._base_dir is None
+
+    # resolve_config_path: 相对路径按锚点解析，绝对路径原样返回
+    assert resolve_config_path("./report", loaded._base_dir) == (cfg_dir / "report").resolve()
+    assert resolve_config_path("../shared/cqdata.yaml", loaded._base_dir) == (
+        tmp_path / "research_root" / "shared" / "cqdata.yaml"
+    ).resolve()
+    abs_p = (tmp_path / "abs_dir").resolve()
+    assert resolve_config_path(abs_p, loaded._base_dir) == abs_p
+    assert resolve_config_path("./rel", None) == (Path.cwd() / "rel").resolve()

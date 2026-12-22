@@ -544,3 +544,72 @@ def test_engine_config_review_regressions(tmp_path: Path, monkeypatch):
     ):
         with pytest.raises(TypeError, match="EngineConfig"):
             fn()
+
+
+def test_config_base_dir_cross_cwd_and_report_dir_placeholders(tmp_path: Path, monkeypatch):
+    """验证 YAML _base_dir 跨 CWD 路径锚定、显式 directory 保持 CWD 语义与 report.dir 占位符 Fail-Fast"""
+    cfg_dir = tmp_path / "strategies" / "mom_v1"
+    cfg_dir.mkdir(parents=True)
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir(parents=True)
+    cfg_path = cfg_dir / "research.yaml"
+    cqe.EngineConfig(
+        data=cqe.DataConfig(cqdata_config="../../config/cqdata.yaml"),
+        report=cqe.ReportConfig(dir="./reports/{{fixed}}/{type}/{name}"),
+    ).to_yaml(cfg_path)
+
+    loaded = cqe.load_config(cfg_path)
+    monkeypatch.chdir(other_cwd)
+
+    # 1. load_panel 中相对 cqdata_config 以 YAML 目录为锚点（不受 CWD 影响）
+    calls: List[Any] = []
+    _install_fake_cqdata(monkeypatch, calls=calls)
+    cqe.load_panel(loaded, table="ashare.kline.1d", load_benchmark=False)
+    expected_cqdata = str((tmp_path / "config" / "cqdata.yaml").resolve())
+    assert calls[0] == ("configure", expected_cqdata)
+
+    # 2. 3 条路线导出时相对 report.dir 均锚定 YAML 目录，并展开 {{}} / {type} / {name}
+    panel = _make_panel(12, 2, tz="Asia/Shanghai")
+    weights = np.full(panel.shape, 0.5)
+    bt = cqe.backtest.weights(weights, panel, config=loaded, name="st_bt")
+    bt_files = bt.export(config=loaded)
+    assert bt_files["json"].parent == (cfg_dir / "reports" / "{fixed}" / "backtest" / "st_bt").resolve()
+
+    score = np.arange(panel.n_steps * panel.n_symbols, dtype=np.float64).reshape(panel.shape)
+    fac = cqe.factor.run(score, panel, config=loaded, horizons=(1, 2), quantiles=2, name="st_fac")
+    fac_files = fac.export(config=loaded)
+    assert fac_files["json"].parent == (cfg_dir / "reports" / "{fixed}" / "factor" / "st_fac").resolve()
+
+    trig_arr = np.zeros(panel.shape, dtype=np.float64)
+    trig_arr[1, 0] = 1.0
+    trig = cqe.trigger.run(trig_arr, panel, config=loaded, horizons=(1, 2), name="st_trig")
+    trig_files = trig.export(config=loaded)
+    assert trig_files["json"].parent == (cfg_dir / "reports" / "{fixed}" / "trigger" / "st_trig").resolve()
+
+    # 3. 显式 directory 保持调用方 CWD 字面语义，不做宏展开且不消费 _base_dir
+    literal_dir = Path("literal_{unknown}")
+    lit_files = bt.export(literal_dir, config=loaded, name="a/b")
+    assert lit_files["json"].parent.resolve() == (other_cwd / literal_dir).resolve()
+
+    # 4. report.dir 无 {name} 占位符时允许自由命名（如含 '/'）
+    no_name_cfg = cqe.EngineConfig(report=cqe.ReportConfig(dir="./plain/{type}"))
+    plain_files = bt.export(config=no_name_cfg, name="ma_top10/qmt")
+    assert plain_files["json"].parent.resolve() == (other_cwd / "plain" / "backtest").resolve()
+
+    # 引用 {name} 时允许片段内合法双点（非路径穿越），如 "v1..v2"
+    range_files = bt.export(config=loaded, name="v1..v2")
+    assert range_files["json"].parent == (cfg_dir / "reports" / "{fixed}" / "backtest" / "v1..v2").resolve()
+
+    # 5. Fail-Fast: 未知占位符、格式修饰符、孤立花括号、缺失 name、引用 {name} 时路径穿越/非法字符
+    with pytest.raises(ValueError, match="未知占位符"):
+        bt.export(config=cqe.EngineConfig(report=cqe.ReportConfig(dir="./out/{date}")))
+    with pytest.raises(ValueError, match="格式修饰符"):
+        bt.export(config=cqe.EngineConfig(report=cqe.ReportConfig(dir="./out/{name:>5}")))
+    with pytest.raises(ValueError, match="Single '}'"):
+        bt.export(config=cqe.EngineConfig(report=cqe.ReportConfig(dir="./out/bad}")))
+    bt_anon = cqe.backtest.weights(weights, panel, config=loaded, name=None)
+    with pytest.raises(ValueError, match="未提供有效的 name"):
+        bt_anon.export(config=loaded)
+    for bad_name in ("../escape", "..", "a/b", "a\\b", "bad:name", "x*y", ".", "trailing."):
+        with pytest.raises(ValueError, match="非法路径字符"):
+            bt.export(config=loaded, name=bad_name)

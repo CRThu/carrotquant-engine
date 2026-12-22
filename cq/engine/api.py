@@ -177,6 +177,8 @@ class FactorRun:
             _extract_report_config(config),
             name=name,
             run_name=self._name,
+            report_type="factor",
+            base_dir=config._base_dir if config is not None else None,
         )
         eff_raw = raw_factor if raw_factor is not None else (self._raw_factor if save_raw else None)
         return export_factor_bundle(
@@ -270,6 +272,8 @@ class TriggerRun:
             _extract_report_config(config),
             name=name,
             run_name=self._name,
+            report_type="trigger",
+            base_dir=config._base_dir if config is not None else None,
         )
         return export_trigger_bundle(
             self._result,
@@ -409,6 +413,8 @@ class BacktestRun:
             report_in,
             name=name,
             run_name=self._name,
+            report_type="backtest",
+            base_dir=config._base_dir if config is not None else None,
         )
         return export_backtest_bundle(
             self._result,

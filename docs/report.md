@@ -19,14 +19,14 @@
    - 均以底层紧凑 NumPy 数组 + 惰性 `pl.DataFrame` 提供（含 `timestamp` UTC 毫秒与 `datetime` 时区格式化双列）：`bt.result.trades`（含 `adj_factor`）、`bt.result.equity_frame`（含 `holding_count`、`top5_weight`、`cum_fees`、`gross_nav`）、`bt.result.positions`（非零持仓明细）、`bt.metrics.round_trips`（含 `mae`、`mfe`、`mfe_efficiency`）、`fac.result.series_frame`（含 `q1..qN_cum_return`）、`trig.result.triggers`、`trig.result.series_frame`（含 `long_count`、`short_count`）。
    - `Panel.matrix_to_frame(matrices, drop_nan=True, drop_zero=False, float_dtype="float64", tz="UTC")` 可将任意 `(T, N)` 矩阵一键转为与 `cq.data.write` 兼容的标准长表。
 3. **归档层（Bundle）**：
-   - `run.export(directory=None, config=..., name=None, ...)`：支持直接传 `directory`，或传 `EngineConfig` 直接落盘至 `report.dir`（不自动拼接子目录），归档完整摘要（`report.md`/`json`/`html`）与全部明细表（`data_format` 唯一取自 `report.data_format`，默认 `parquet`；`FactorRun.export` 默认自动附带原始因子 `factor.parquet`，大面板可传 `save_raw=False` 关闭）。
+   - `run.export(directory=None, config=..., name=None, ...)`：支持直接传 `directory`（按调用方字面路径/CWD 解析，不做占位符展开），或传 `EngineConfig` 落盘至 `report.dir`（相对路径以配置文件所在目录为锚点，纯内存 `EngineConfig` 回退 CWD；支持 `{name}` / `{type}` 白名单占位符与 `{{` / `}}` 字面量转义，未知占位符、缺失 `name` 或引用 `{name}` 时的路径穿越字符立即 Fail-Fast），归档完整摘要（`report.md`/`json`/`html`）与全部明细表（`data_format` 唯一取自 `report.data_format`，默认 `parquet`；`FactorRun.export` 默认自动附带原始因子 `factor.parquet`，大面板可传 `save_raw=False` 关闭）。
    - 顶层门面（`load_panel`、`cqe.factor.run`、`cqe.trigger.run`、`cqe.backtest.weights` / `strategy`、`BacktestRun.analyze`、`to_markdown`、`BacktestRun.to_json`、`to_html`、`export`）统一只接受 `Optional[EngineConfig]` 作为口径参数唯一入口（`FactorRun.to_json` / `TriggerRun.to_json` 仅接受 `path`/`indent`；`freq`/`tz`/`matching_mode`/`risk_free_rate`/`data_format` 不再提供散装覆盖参数，亦不接受子配置对象直传）；`load_panel` 保留 `source=` 供多源交叉对比；`BacktestRun` 未显式调用 `analyze()` 时自动按传入的 `config.report.risk_free_rate` 计算并缓存绩效指标（显式 `analyze()` 后锁定结果不被后续渲染/导出覆盖）。
 
 ---
 
 ## 1. 统一配置中心与可选数据加载 (`cq.engine.config` / `cq.engine.io`)
 
-`DataConfig`（含可选 `BenchmarkConfig`）、`BacktestConfig`、`ReportConfig` 与顶层 3 段聚合根 `EngineConfig` 均支持 `to_dict / from_dict`、`to_json / from_json`（文本）、`to_yaml / from_yaml`（文本）与 `from_file`（按 `.json/.yaml/.yml` 加载文件，零路径猜测，未知键立即 Fail-Fast；配置与调用中的相对路径均按**当前工作目录 CWD** 解析）。顶层提供 `cqe.load_config(path=None)`（显式路径优先，未传则读取环境变量 `CQENGINE_CONFIG`）与可选 `cqe.load_panel(cfg, ...)`（函数内延迟导入 `cq.data`，直接读取 YAML 中的主表、复权、基准与起止日期，并读取 `metadata.json["timezone"]` 写入 `Panel.tz`，自动透传给回测与指标）：
+`DataConfig`（含可选 `BenchmarkConfig`）、`BacktestConfig`、`ReportConfig` 与顶层 3 段聚合根 `EngineConfig` 均支持 `to_dict / from_dict`、`to_json / from_json`（文本）、`to_yaml / from_yaml`（文本）与 `from_file`（按 `.json/.yaml/.yml` 加载文件，零路径猜测，未知键立即 Fail-Fast）。路径锚定规则：经 `from_file` / `load_config` 加载的配置会自动记录内部 `_base_dir`（不参与序列化与比较），`data.cqdata_config` 与 `report.dir` 中的相对路径均以**配置文件所在目录**为锚点解析（纯内存构造回退 CWD，绝对路径原样保留）；显式传入 `run.export(directory=...)` 时保持字面路径（相对 CWD，不展开占位符）。`report.dir` 支持 `{name}` 与 `{type}`（`"backtest"` / `"factor"` / `"trigger"`）白名单占位符，字面量花括号使用 `{{` / `}}` 转义；仅当实际引用 `{name}` 时校验 `name` 非空且不为 `.`/`..`、不以 `.` 结尾且不含 `/`, `\` 及 Windows 非法文件名字符。顶层提供 `cqe.load_config(path=None)`（显式路径优先，未传则读取环境变量 `CQENGINE_CONFIG`）与可选 `cqe.load_panel(cfg, ...)`（函数内延迟导入 `cq.data`，直接读取 YAML 中的主表、复权、基准与起止日期，并读取 `metadata.json["timezone"]` 写入 `Panel.tz`，自动透传给回测与指标）：
 
 ```python
 import cq.engine as cqe
