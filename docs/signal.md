@@ -87,19 +87,17 @@ import cq.engine as cqe
 fac = cqe.factor.run(
     score,                       # np.ndarray 或向量化函数 fn(panel)
     panel,
+    config=cqe.EngineConfig(backtest=cqe.BacktestConfig(freq="1d", matching_mode="open")),  # tz 为 None 时沿用 panel.tz
     horizons=(1, 5, 10, 20),     # 远期持有周期（自动去重升序，最小周期为主周期）
     quantiles=5,                 # 横截面分组数（>= 2）
-    entry="open",                # 默认 "open"（t 步因子 t+1 开盘入场），可选 "close"
     respect_tradable=True,       # 默认过滤入场日不可买标的
-    freq="1d",                   # 显式周期标识（用于多空/超额夏普年化换算）
-    tz="UTC",                    # IANA 时区（明细 datetime 列格式化）
     check_lookahead=True,        # 仅传入函数时生效，默认自动执行截断校验
     sample_steps=5,              # 防未来抽样截断检查次数
 )
 
 print(fac.to_markdown(title="Momentum"))  # 可配置 Markdown 摘要
-fac.to_html(path="reports/factor.html")   # 交互式 HTML
-fac.export("artifacts/factor", data_format="parquet", raw_factor=score)
+fac.to_html(path="report/factor.html")   # 交互式 HTML
+fac.export("artifacts/factor", config=cqe.EngineConfig(report=cqe.ReportConfig(data_format="parquet")), raw_factor=score)
 
 res = fac.result                          # 底层 FactorResult
 summary = res.to_dict()                   # 严格 JSON 安全摘要字典
@@ -128,15 +126,14 @@ import cq.engine as cqe
 trig = cqe.trigger.run(
     triggers,
     panel,
+    config=cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode="open")),  # tz 为 None 时沿用 panel.tz
     horizons=(1, 5, 10, 20),     # 远期持有周期（自动去重升序）
-    entry="open",                # 默认 "open"（t 步触发 t+1 开盘入场），可选 "close"
     respect_tradable=True,       # 默认过滤入场日不可买（做多）或不可卖（做空）标的
-    tz="UTC",                    # IANA 时区（月度时间等权分组与明细 datetime 列格式化）
 )
 
 print(trig.to_markdown(title="Breakout"))  # 可配置 Markdown 摘要
-trig.to_html(path="reports/trigger.html")  # 交互式 HTML
-trig.export("artifacts/trigger", data_format="parquet")
+trig.to_html(path="report/trigger.html")  # 交互式 HTML
+trig.export("artifacts/trigger", config=cqe.EngineConfig(report=cqe.ReportConfig(data_format="parquet")))
 
 res = trig.result                          # 底层 TriggerResult
 summary = res.to_dict()                    # 严格 JSON 安全摘要字典
@@ -151,5 +148,5 @@ series_df = res.series_frame               # 惰性逐 Bar 覆盖率与触发计
 - 自动诊断告警 (`warnings`)：零触发、总触发次数过少（<30 次）或不可交易拦截率过高（>10%）。
 
 ### 入场与远期收益口径（基于后复权价）
-- **`entry="open"`（默认，防未来）**：`t` 步信号以 `adj_open[t+1]` 入场，`adj_open[t+1+h]` 离场；开启 `respect_tradable=True` 时，连续因子与离散做多要求 `can_buy[t+1] == True`，离散做空要求 `can_sell[t+1] == True`。
-- **`entry="close"`（显式可选）**：`t` 步信号以 `adj_close[t]` 入场，`adj_close[t+h]` 离场；可交易过滤对齐至 `t` 步。
+- **`matching_mode="open"`（默认，防未来；底层 `analyze_*` 参数名为 `entry`）**：`t` 步信号以 `adj_open[t+1]` 入场，`adj_open[t+1+h]` 离场；开启 `respect_tradable=True` 时，连续因子与离散做多要求 `can_buy[t+1] == True`，离散做空要求 `can_sell[t+1] == True`。
+- **`matching_mode="close"`（显式可选）**：`t` 步信号以 `adj_close[t]` 入场，`adj_close[t+h]` 离场；可交易过滤对齐至 `t` 步。

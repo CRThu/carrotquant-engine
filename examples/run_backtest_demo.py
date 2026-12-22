@@ -107,7 +107,9 @@ def main() -> None:
     print()
 
     # 3. 路线三（实现 A）：目标权重矩阵回测（每 5 日调仓 Top-3 等权）
-    bt_cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open")
+    bt_cfg = cqe.EngineConfig(
+        backtest=cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open")
+    )
     weights = cqe.backtest.top_k_weights(score, k=3, rebalance_every=5)
     bt_weights = cqe.backtest.weights(weights, panel, config=bt_cfg)
     print(bt_weights.to_markdown(title="Route A: 5D Momentum Top-3 (Weights)"))

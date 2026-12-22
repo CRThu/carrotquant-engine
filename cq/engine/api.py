@@ -16,6 +16,7 @@ from cq.engine.config import (
     BacktestConfig,
     EngineConfig,
     ReportConfig,
+    _validate_engine_config,
     _validate_optional_str,
 )
 from cq.engine.guard import check_lookahead as _check_lookahead
@@ -35,10 +36,7 @@ from cq.engine.report import (
     trigger_to_json,
     trigger_to_markdown,
 )
-from cq.engine.report.common import (
-    DataFormat,
-    resolve_export_options,
-)
+from cq.engine.report.common import resolve_export_options
 from cq.engine.result import BacktestResult
 from cq.engine.signal import (
     FactorResult,
@@ -54,6 +52,30 @@ def _resolve_title(title: Optional[str], name: Optional[str], base_title: str) -
     if title is not None:
         return title
     return f"{name} - {base_title}" if name else base_title
+
+
+def _extract_backtest_config(config: Optional[EngineConfig]) -> Optional[BacktestConfig]:
+    cfg = _validate_engine_config(config)
+    return cfg.backtest if cfg is not None else None
+
+
+def _extract_report_config(config: Optional[EngineConfig]) -> Optional[ReportConfig]:
+    cfg = _validate_engine_config(config)
+    return cfg.report if cfg is not None else None
+
+
+def _resolve_signal_cfg(
+    config: Optional[EngineConfig],
+    panel: Panel,
+) -> tuple[BacktestConfig, str]:
+    """校验 EngineConfig 并解析信号路由共享的 BacktestConfig 与时区（未指定时沿用 panel.tz）。"""
+    bt_cfg = _extract_backtest_config(config) or BacktestConfig()
+    eff_tz = (
+        bt_cfg.tz
+        if bt_cfg.tz is not None
+        else (panel.tz if isinstance(panel, Panel) and panel.tz else "UTC")
+    )
+    return bt_cfg, eff_tz
 
 
 def _resolve_signal_matrix(
@@ -91,7 +113,7 @@ class FactorRun:
 
     @property
     def name(self) -> Optional[str]:
-        """可选运行/策略命名（供 export() 默认子目录与默认报告标题使用）"""
+        """可选运行/策略命名（供 report.json metadata.name 与默认报告标题使用）"""
         return self._name
 
     @property
@@ -102,14 +124,14 @@ class FactorRun:
     def to_markdown(
         self,
         *,
-        config: Optional[ReportConfig] = None,
+        config: Optional[EngineConfig] = None,
         path: Optional[Union[str, Path]] = None,
         title: Optional[str] = None,
     ) -> str:
         """生成面向 Agent / 终端的 Markdown 因子研究报告"""
         return factor_to_markdown(
             self._result,
-            config=config,
+            config=_extract_report_config(config),
             path=path,
             title=_resolve_title(title, self._name, "Factor Analysis Report"),
         )
@@ -126,14 +148,14 @@ class FactorRun:
     def to_html(
         self,
         *,
-        config: Optional[ReportConfig] = None,
+        config: Optional[EngineConfig] = None,
         path: Optional[Union[str, Path]] = None,
         title: Optional[str] = None,
     ) -> str:
         """生成单文件离线交互式 HTML 因子研究报告"""
         return factor_to_html(
             self._result,
-            config=config,
+            config=_extract_report_config(config),
             path=path,
             title=_resolve_title(title, self._name, "Factor Analysis Report"),
         )
@@ -143,7 +165,6 @@ class FactorRun:
         directory: Optional[Union[str, Path]] = None,
         *,
         config: Optional[EngineConfig] = None,
-        data_format: Optional[DataFormat] = None,
         name: Optional[str] = None,
         raw_factor: Optional[np.ndarray] = None,
         raw_dtype: Literal["float32", "float64"] = "float32",
@@ -153,11 +174,9 @@ class FactorRun:
         """按显式目录或 `EngineConfig` 归档完整因子摘要与明细产物（默认自动附带原始 factor.parquet）"""
         out_dir, report_cfg, fmt, eff_name = resolve_export_options(
             directory,
-            config,
-            data_format,
+            _extract_report_config(config),
             name=name,
             run_name=self._name,
-            default_subdir="factor",
         )
         eff_raw = raw_factor if raw_factor is not None else (self._raw_factor if save_raw else None)
         return export_factor_bundle(
@@ -190,7 +209,7 @@ class TriggerRun:
 
     @property
     def name(self) -> Optional[str]:
-        """可选运行/策略命名（供 export() 默认子目录与默认报告标题使用）"""
+        """可选运行/策略命名（供 report.json metadata.name 与默认报告标题使用）"""
         return self._name
 
     @property
@@ -201,14 +220,14 @@ class TriggerRun:
     def to_markdown(
         self,
         *,
-        config: Optional[ReportConfig] = None,
+        config: Optional[EngineConfig] = None,
         path: Optional[Union[str, Path]] = None,
         title: Optional[str] = None,
     ) -> str:
         """生成面向 Agent / 终端的 Markdown 触发信号报告"""
         return trigger_to_markdown(
             self._result,
-            config=config,
+            config=_extract_report_config(config),
             path=path,
             title=_resolve_title(title, self._name, "Trigger Signal Report"),
         )
@@ -225,14 +244,14 @@ class TriggerRun:
     def to_html(
         self,
         *,
-        config: Optional[ReportConfig] = None,
+        config: Optional[EngineConfig] = None,
         path: Optional[Union[str, Path]] = None,
         title: Optional[str] = None,
     ) -> str:
         """生成单文件离线交互式 HTML 触发信号报告"""
         return trigger_to_html(
             self._result,
-            config=config,
+            config=_extract_report_config(config),
             path=path,
             title=_resolve_title(title, self._name, "Trigger Signal Report"),
         )
@@ -242,18 +261,15 @@ class TriggerRun:
         directory: Optional[Union[str, Path]] = None,
         *,
         config: Optional[EngineConfig] = None,
-        data_format: Optional[DataFormat] = None,
         name: Optional[str] = None,
         title: Optional[str] = None,
     ) -> Dict[str, Path]:
         """按显式目录或 `EngineConfig` 归档完整触发信号摘要与明细产物"""
         out_dir, report_cfg, fmt, eff_name = resolve_export_options(
             directory,
-            config,
-            data_format,
+            _extract_report_config(config),
             name=name,
             run_name=self._name,
-            default_subdir="trigger",
         )
         return export_trigger_bundle(
             self._result,
@@ -274,16 +290,18 @@ class TriggerRun:
 class BacktestRun:
     """策略回测运行句柄（封装 BacktestResult、按需绩效归因与统一渲染/归档能力）"""
 
-    __slots__ = ("_result", "_metrics", "_name")
+    __slots__ = ("_result", "_metrics", "_metrics_explicit", "_metrics_rf", "_name")
 
     def __init__(self, result: BacktestResult, *, name: Optional[str] = None) -> None:
         self._result = result
         self._metrics: Optional[PerformanceMetrics] = None
+        self._metrics_explicit: bool = False
+        self._metrics_rf: Optional[float] = None
         self._name = _validate_optional_str(name, "name")
 
     @property
     def name(self) -> Optional[str]:
-        """可选运行/策略命名（供 export() 默认子目录与默认报告标题使用）"""
+        """可选运行/策略命名（供 report.json metadata.name 与默认报告标题使用）"""
         return self._name
 
     @property
@@ -291,41 +309,53 @@ class BacktestRun:
         """底层回测原始结果 (`BacktestResult`)"""
         return self._result
 
+    def _ensure_metrics(self, report_cfg: Optional[ReportConfig] = None) -> PerformanceMetrics:
+        """惰性计算并缓存绩效指标；仅按实际参与计算的 risk_free_rate 判重，避免无关渲染字段变更触发重算。"""
+        if self._metrics is None:
+            self._metrics = analyze_backtest(self._result, config=report_cfg)
+            self._metrics_rf = float(report_cfg.risk_free_rate) if report_cfg is not None else 0.0
+        elif not self._metrics_explicit and report_cfg is not None:
+            eff_rf = float(report_cfg.risk_free_rate)
+            if eff_rf != self._metrics_rf:
+                self._metrics = analyze_backtest(self._result, config=report_cfg)
+                self._metrics_rf = eff_rf
+        return self._metrics
+
     @property
     def metrics(self) -> PerformanceMetrics:
-        """回测绩效指标（首次访问时按默认 `ReportConfig()` 惰性计算并缓存）"""
-        if self._metrics is None:
-            self._metrics = analyze_backtest(self._result)
-        return self._metrics
+        """回测绩效指标（首次访问时按默认 `ReportConfig()` 计算；或沿用此前传入的 `config.report` / 显式 `analyze()` 结果）"""
+        return self._ensure_metrics(None)
 
     def analyze(
         self,
         *,
-        config: Optional[ReportConfig] = None,
-        risk_free_rate: Optional[float] = None,
+        config: Optional[EngineConfig] = None,
         benchmark: Optional[np.ndarray] = None,
     ) -> PerformanceMetrics:
-        """使用自定义 `ReportConfig`、`risk_free_rate` 或外部基准序列重新计算并缓存绩效指标"""
+        """使用自定义 `EngineConfig` 或外部基准序列重新计算并缓存绩效指标"""
+        report_cfg = _extract_report_config(config)
         self._metrics = analyze_backtest(
             self._result,
-            config=config,
-            risk_free_rate=risk_free_rate,
+            config=report_cfg,
             benchmark=benchmark,
         )
+        self._metrics_explicit = True
+        self._metrics_rf = float(report_cfg.risk_free_rate) if report_cfg is not None else 0.0
         return self._metrics
 
     def to_markdown(
         self,
         *,
-        config: Optional[ReportConfig] = None,
+        config: Optional[EngineConfig] = None,
         path: Optional[Union[str, Path]] = None,
         title: Optional[str] = None,
     ) -> str:
         """生成面向 Agent / 终端的 Markdown 回测报告"""
+        report_cfg = _extract_report_config(config)
         return backtest_to_markdown(
             self._result,
-            self.metrics,
-            config=config,
+            self._ensure_metrics(report_cfg),
+            config=report_cfg,
             path=path,
             title=_resolve_title(title, self._name, "Backtest Report"),
         )
@@ -333,24 +363,33 @@ class BacktestRun:
     def to_json(
         self,
         *,
+        config: Optional[EngineConfig] = None,
         path: Optional[Union[str, Path]] = None,
         indent: int = 2,
     ) -> str:
         """生成统一 4 段信封 (metadata/metrics/tables/warnings) 的 JSON 回测摘要"""
-        return backtest_to_json(self._result, self.metrics, name=self._name, path=path, indent=indent)
+        report_cfg = _extract_report_config(config)
+        return backtest_to_json(
+            self._result,
+            self._ensure_metrics(report_cfg),
+            name=self._name,
+            path=path,
+            indent=indent,
+        )
 
     def to_html(
         self,
         *,
-        config: Optional[ReportConfig] = None,
+        config: Optional[EngineConfig] = None,
         path: Optional[Union[str, Path]] = None,
         title: Optional[str] = None,
     ) -> str:
         """生成单文件离线交互式 HTML 回测报告"""
+        report_cfg = _extract_report_config(config)
         return backtest_to_html(
             self._result,
-            self.metrics,
-            config=config,
+            self._ensure_metrics(report_cfg),
+            config=report_cfg,
             path=path,
             title=_resolve_title(title, self._name, "Backtest Report"),
         )
@@ -360,23 +399,21 @@ class BacktestRun:
         directory: Optional[Union[str, Path]] = None,
         *,
         config: Optional[EngineConfig] = None,
-        data_format: Optional[DataFormat] = None,
         name: Optional[str] = None,
         title: Optional[str] = None,
     ) -> Dict[str, Path]:
         """按显式目录或 `EngineConfig` 归档完整回测摘要与明细产物"""
+        report_in = _extract_report_config(config)
         out_dir, report_cfg, fmt, eff_name = resolve_export_options(
             directory,
-            config,
-            data_format,
+            report_in,
             name=name,
             run_name=self._name,
-            default_subdir="backtest",
         )
         return export_backtest_bundle(
             self._result,
             out_dir,
-            self.metrics,
+            self._ensure_metrics(report_in),
             config=report_cfg,
             data_format=fmt,
             name=eff_name,
@@ -404,30 +441,28 @@ class _FactorNamespace:
         factor: Union[np.ndarray, Callable[[Panel], np.ndarray]],
         panel: Panel,
         *,
+        config: Optional[EngineConfig] = None,
         horizons: Sequence[int] = (1, 5, 10, 20),
         quantiles: int = 5,
-        entry: Literal["open", "close"] = "open",
         respect_tradable: bool = True,
-        freq: str = "1d",
-        tz: Optional[str] = None,
         name: Optional[str] = None,
         check_lookahead: bool = True,
         sample_steps: int = 5,
     ) -> FactorRun:
-        """评估连续横截面因子（支持矩阵或向量化函数 fn(panel)，函数默认执行防未来校验）并返回 `FactorRun` 句柄"""
+        """评估连续横截面因子（freq/matching_mode/tz 统一取自 config，未传 tz 时沿用 panel.tz；支持矩阵或函数 fn(panel)）"""
+        bt_cfg, eff_tz = _resolve_signal_cfg(config, panel)
         factor_mat = _resolve_signal_matrix(
             factor, panel, check_lookahead=check_lookahead, sample_steps=sample_steps
         )
-        eff_tz = tz if tz is not None else (panel.tz if isinstance(panel, Panel) and panel.tz else "UTC")
         return FactorRun(
             analyze_factor(
                 factor_mat,
                 panel,
                 horizons=horizons,
                 quantiles=quantiles,
-                entry=entry,
+                entry=bt_cfg.matching_mode,
                 respect_tradable=respect_tradable,
-                freq=freq,
+                freq=bt_cfg.freq,
                 tz=eff_tz,
             ),
             name=name,
@@ -443,25 +478,24 @@ class _TriggerNamespace:
         triggers: Union[np.ndarray, Callable[[Panel], np.ndarray]],
         panel: Panel,
         *,
+        config: Optional[EngineConfig] = None,
         horizons: Sequence[int] = (1, 5, 10, 20),
-        entry: Literal["open", "close"] = "open",
         respect_tradable: bool = True,
-        tz: Optional[str] = None,
         name: Optional[str] = None,
         check_lookahead: bool = True,
         sample_steps: int = 5,
     ) -> TriggerRun:
-        """评估离散触发信号（-1/0/+1 或 bool；支持矩阵或向量化函数 fn(panel)）并返回 `TriggerRun` 句柄"""
+        """评估离散触发信号（-1/0/+1 或 bool；matching_mode/tz 统一取自 config，未传 tz 时沿用 panel.tz）"""
+        bt_cfg, eff_tz = _resolve_signal_cfg(config, panel)
         triggers_mat = _resolve_signal_matrix(
             triggers, panel, check_lookahead=check_lookahead, sample_steps=sample_steps
         )
-        eff_tz = tz if tz is not None else (panel.tz if isinstance(panel, Panel) and panel.tz else "UTC")
         return TriggerRun(
             analyze_triggers(
                 triggers_mat,
                 panel,
                 horizons=horizons,
-                entry=entry,
+                entry=bt_cfg.matching_mode,
                 respect_tradable=respect_tradable,
                 tz=eff_tz,
             ),
@@ -477,18 +511,25 @@ class _BacktestNamespace:
         weights: Union[np.ndarray, Callable[[Panel], np.ndarray]],
         panel: Panel,
         *,
-        config: Optional[BacktestConfig] = None,
+        config: Optional[EngineConfig] = None,
         normalize: bool = False,
         name: Optional[str] = None,
         check_lookahead: bool = True,
         sample_steps: int = 5,
     ) -> BacktestRun:
         """向量化目标权重回测（支持权重矩阵或函数 fn(panel)，函数默认执行防未来校验），返回 `BacktestRun` 句柄"""
+        # 先校验 config，避免非法入参时白跑 check_lookahead 与全量信号计算
+        bt_cfg = _extract_backtest_config(config)
         weights_mat = _resolve_signal_matrix(
             weights, panel, check_lookahead=check_lookahead, sample_steps=sample_steps
         )
         return BacktestRun(
-            backtest_weights(weights_mat, panel, config=config, normalize=normalize),
+            backtest_weights(
+                weights_mat,
+                panel,
+                config=bt_cfg,
+                normalize=normalize,
+            ),
             name=name,
         )
 
@@ -497,11 +538,14 @@ class _BacktestNamespace:
         on_bar: Callable[[BarContext], None],
         panel: Panel,
         *,
-        config: Optional[BacktestConfig] = None,
+        config: Optional[EngineConfig] = None,
         name: Optional[str] = None,
     ) -> BacktestRun:
         """逐 Bar 事件循环策略回测，返回 `BacktestRun` 句柄"""
-        return BacktestRun(backtest_strategy(on_bar, panel, config=config), name=name)
+        return BacktestRun(
+            backtest_strategy(on_bar, panel, config=_extract_backtest_config(config)),
+            name=name,
+        )
 
     @staticmethod
     def top_k_weights(

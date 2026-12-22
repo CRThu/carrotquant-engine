@@ -3,7 +3,7 @@
 
 前置条件：
 1. 已安装 `carrotquant-data` 且本地已同步 A 股日线、复权因子与基准指数数据；
-2. 已配置环境变量 `CQDATA_CONFIG` 指向本地 `cqdata.yaml`（或在 `examples/research.yaml` 中设置 `cqdata_config`）。
+2. 在 `examples/research.yaml` 中设置 `data.cqdata_config` 指向本地 `cqdata.yaml`（留空则不调用 `cq.data.configure()`，沿用 `cq.data` 既有配置：已设 `CQDATA_CONFIG` 时自动加载，否则使用默认配置）。
 
 说明：本脚本为接入模板，不参与常规离线 CI 测试。
 """
@@ -48,18 +48,19 @@ def main() -> None:
     fac = cqe.factor.run(
         score,
         panel,
+        config=cfg,
         horizons=(1, 5, 10, 20),
         quantiles=5,
-        name=f"{STRATEGY_NAME}/factor",
+        name=STRATEGY_NAME,
     )
-    print(fac.to_markdown(config=cfg.report))
-    fac.export(config=cfg)
+    print(fac.to_markdown(config=cfg))
+    # 单路线版本直接 fac.export(config=cfg) 写入 ./report/；本示例同脚本导两路线故显式分目录
+    fac.export(Path(cfg.report.dir or "./report") / "factor", config=cfg)
 
     weights = cqe.backtest.top_k_weights(score, k=20, rebalance_every=5)
-    bt = cqe.backtest.weights(weights, panel, config=cfg.backtest, name=f"{STRATEGY_NAME}/backtest")
-    bt.analyze(config=cfg.report)
-    print(bt.to_markdown(config=cfg.report))
-    bt.export(config=cfg)
+    bt = cqe.backtest.weights(weights, panel, config=cfg, name=STRATEGY_NAME)
+    print(bt.to_markdown(config=cfg))
+    bt.export(Path(cfg.report.dir or "./report") / "backtest", config=cfg)
 
 
 if __name__ == "__main__":

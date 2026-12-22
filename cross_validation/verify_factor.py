@@ -24,7 +24,7 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
-from cq.engine import factor
+from cq.engine import BacktestConfig, EngineConfig, ReportConfig, factor
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -111,16 +111,16 @@ def run_factor_verification(ds: SampleDataset) -> VerificationSuite:
 
     for entry in ("open", "close"):
         for respect_tradable in (True, False):
-            case = f"entry={entry}, tradable={respect_tradable}"
+            case = f"matching_mode={entry}, tradable={respect_tradable}"
             fac_run = factor.run(
                 ds.ma_spread,
                 panel,
+                config=EngineConfig(
+                    backtest=BacktestConfig(matching_mode=entry, freq="1d", tz="Asia/Shanghai")
+                ),
                 horizons=horizons,
                 quantiles=quantiles,
-                entry=entry,
                 respect_tradable=respect_tradable,
-                freq="1d",
-                tz="Asia/Shanghai",
             )
             fac_res = fac_run.result
 
@@ -281,7 +281,9 @@ def run_factor_verification(ds: SampleDataset) -> VerificationSuite:
             # 导出归档包报表一致性验证（JSON + CSV + Parquet + 原始因子 Parquet 逐列核验）
             with tempfile.TemporaryDirectory() as tmpdir:
                 files = fac_run.export(
-                    Path(tmpdir) / "csv", data_format="csv", raw_factor=ds.ma_spread
+                    Path(tmpdir) / "csv",
+                    config=EngineConfig(report=ReportConfig(data_format="csv")),
+                    raw_factor=ds.ma_spread,
                 )
                 rep_json = json.loads(files["json"].read_text(encoding="utf-8"))
                 series_df = pl.read_csv(files["series"])
@@ -334,7 +336,10 @@ def run_factor_verification(ds: SampleDataset) -> VerificationSuite:
                     float(np.max(np.abs(csv_ic5[fin_csv] - fac_res.ic_series[5][fin_csv]))),
                     1e-12,
                 )
-                pq_files = fac_run.export(Path(tmpdir) / "pq", data_format="parquet")
+                pq_files = fac_run.export(
+                    Path(tmpdir) / "pq",
+                    config=EngineConfig(report=ReportConfig(data_format="parquet")),
+                )
                 suite.check_equal(case, "bundle.pq_series_rows", pl.read_parquet(pq_files["series"]).height, t_len)
 
     return suite

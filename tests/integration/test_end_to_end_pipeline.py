@@ -139,11 +139,12 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
     score_loop = cqe.generate_signal(momentum_5d_loop, panel, default_value=np.nan)
     np.testing.assert_allclose(score_loop, score_vec, rtol=0.0, atol=1e-12, equal_nan=True)
 
+    mm_cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode=matching_mode))
     fac_vec_run = cqe.factor.run(
-        score_vec, panel, horizons=(1, 5, 10), quantiles=3, entry=matching_mode
+        score_vec, panel, config=mm_cfg, horizons=(1, 5, 10), quantiles=3
     )
     fac_loop_run = cqe.factor.run(
-        score_loop, panel, horizons=(1, 5, 10), quantiles=3, entry=matching_mode
+        score_loop, panel, config=mm_cfg, horizons=(1, 5, 10), quantiles=3
     )
     fac_vec = fac_vec_run.result
     assert isinstance(fac_vec_run, cqe.FactorRun) and isinstance(fac_vec, cqe.FactorResult)
@@ -173,8 +174,8 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
     disc_vec = cqe.check_lookahead(breakout_vec_fn, panel, sample_steps=4)
     disc_loop = cqe.generate_signal(breakout_loop_fn, panel, default_value=0.0)
     np.testing.assert_array_equal(disc_loop, disc_vec)
-    trig_vec_run = cqe.trigger.run(disc_vec, panel, horizons=(1, 5), entry=matching_mode)
-    trig_loop_run = cqe.trigger.run(disc_loop, panel, horizons=(1, 5), entry=matching_mode)
+    trig_vec_run = cqe.trigger.run(disc_vec, panel, config=mm_cfg, horizons=(1, 5))
+    trig_loop_run = cqe.trigger.run(disc_loop, panel, config=mm_cfg, horizons=(1, 5))
     trig_vec = trig_vec_run.result
     assert isinstance(trig_vec_run, cqe.TriggerRun) and isinstance(trig_vec, cqe.TriggerResult)
     assert trig_vec.total_triggers > 0
@@ -182,7 +183,11 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
 
     # 3. 回测三写法全链路对拍：cqe.backtest.weights vs order_target_weights vs 逐股 order_target_percent
     weights = cqe.backtest.top_k_weights(score_vec, k=3, rebalance_every=5)
-    cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode=matching_mode, tz="Asia/Shanghai")
+    cfg = cqe.EngineConfig(
+        backtest=cqe.BacktestConfig(
+            initial_cash=1_000_000.0, matching_mode=matching_mode, tz="Asia/Shanghai"
+        )
+    )
     bt_w_run = cqe.backtest.weights(weights, panel, config=cfg)
     bt_s_batch_run = cqe.backtest.strategy(
         lambda ctx: ctx.order_target_weights(weights[ctx.step]),
@@ -253,8 +258,10 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
     md = bt_w_run.to_markdown(title="E2E Pipeline")
     assert "## E2E Pipeline" in md and "基准归因" in md
 
+    csv_r_cfg = cqe.EngineConfig(report=cqe.ReportConfig(data_format="csv"))
+    json_r_cfg = cqe.EngineConfig(report=cqe.ReportConfig(data_format="json"))
     bt_bundle = bt_w_run.export(
-        tmp_path / f"bt_bundle_{matching_mode}", data_format="csv", title="E2E Pipeline"
+        tmp_path / f"bt_bundle_{matching_mode}", config=csv_r_cfg, title="E2E Pipeline"
     )
     assert set(bt_bundle.keys()) == {
         "markdown",
@@ -276,17 +283,17 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
     assert pl.read_csv(bt_bundle["round_trips"]).height == metrics_w.n_closed_trades
 
     fac_bundle = fac_vec_run.export(
-        tmp_path / f"fac_bundle_{matching_mode}", data_format="csv", title="E2E Factor"
+        tmp_path / f"fac_bundle_{matching_mode}", config=csv_r_cfg, title="E2E Factor"
     )
     assert set(fac_bundle.keys()) == {"markdown", "json", "html", "series", "raw_factor"}
     fac_no_raw = fac_vec_run.export(
-        tmp_path / f"fac_noraw_{matching_mode}", data_format="csv", save_raw=False
+        tmp_path / f"fac_noraw_{matching_mode}", config=csv_r_cfg, save_raw=False
     )
     assert set(fac_no_raw.keys()) == {"markdown", "json", "html", "series"}
     assert json.loads(fac_bundle["json"].read_text(encoding="utf-8"))["metadata"]["type"] == "factor"
 
     trig_bundle = trig_vec_run.export(
-        tmp_path / f"trig_bundle_{matching_mode}", data_format="json", title="E2E Trigger"
+        tmp_path / f"trig_bundle_{matching_mode}", config=json_r_cfg, title="E2E Trigger"
     )
     assert set(trig_bundle.keys()) == {"markdown", "json", "html", "series", "triggers"}
     for p in trig_bundle.values():
@@ -301,7 +308,7 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
     eng_yaml = tmp_path / f"engine_{matching_mode}.yaml"
     eng_cfg.to_yaml(eng_yaml)
     reloaded = cqe.EngineConfig.from_file(eng_yaml)
-    bt_replay = cqe.backtest.weights(weights, panel, config=reloaded.backtest).result
+    bt_replay = cqe.backtest.weights(weights, panel, config=reloaded).result
     np.testing.assert_allclose(bt_replay.equity_curve, bt_w.equity_curve, rtol=0.0, atol=1e-12)
 
 
@@ -360,12 +367,14 @@ def test_adjustment_modes_equivalence_and_split_scale_invariance():
     weights = np.full((8, 2), np.nan)
     weights[0] = [0.6, 0.4]
     weights[5] = [0.0, 0.5]
-    cfg = cqe.BacktestConfig(
-        initial_cash=100_000.0,
-        matching_mode="open",
-        commission_rate=0.0,
-        slippage=0.0,
-        enable_t1=False,
+    cfg = cqe.EngineConfig(
+        backtest=cqe.BacktestConfig(
+            initial_cash=100_000.0,
+            matching_mode="open",
+            commission_rate=0.0,
+            slippage=0.0,
+            enable_t1=False,
+        )
     )
 
     run_ref = cqe.backtest.weights(weights, p_ndarray, config=cfg)
@@ -451,13 +460,21 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
     triggers = cqe.generate_signal(event_trigger_fn, panel, default_value=0.0)
     assert int(np.sum(triggers > 0)) == len(ev_rows)
 
-    trig_run = cqe.trigger.run(triggers, panel, horizons=(1, 5, 10), entry="open", tz="Asia/Shanghai")
+    sig_cfg = cqe.EngineConfig(
+        backtest=cqe.BacktestConfig(matching_mode="open", tz="Asia/Shanghai")
+    )
+    trig_run = cqe.trigger.run(triggers, panel, config=sig_cfg, horizons=(1, 5, 10))
     trig_res = trig_run.result
     assert trig_res.total_triggers > 0
 
     # 2. signals_to_weights 离散触发 -> 权重 -> 双路线回测严格对拍
     weights = cqe.backtest.signals_to_weights(triggers, max_positions=2)
-    bt_cfg = cqe.BacktestConfig(initial_cash=500_000.0, matching_mode="open", tz="Asia/Shanghai")
+    bt_cfg = cqe.EngineConfig(
+        backtest=cqe.BacktestConfig(
+            initial_cash=500_000.0, matching_mode="open", tz="Asia/Shanghai"
+        ),
+        report=cqe.ReportConfig(risk_free_rate=0.02, theme="dark", data_format="parquet"),
+    )
     bt_w_run = cqe.backtest.weights(weights, panel, config=bt_cfg)
     bt_w = bt_w_run.result
 
@@ -474,8 +491,7 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
     assert bt_s.trades.equals(bt_w.trades)
 
     # 3. ReportConfig 全量归因（含 MFE + ExitTiming + Symbol Attribution）
-    r_cfg = cqe.ReportConfig(risk_free_rate=0.02, theme="dark")
-    metrics = bt_w_run.analyze(config=r_cfg)
+    metrics = bt_w_run.analyze(config=bt_cfg)
     assert metrics.avg_trade_efficiency is not None
     assert metrics.exit_timing is not None
     assert len(metrics.symbol_attribution) > 0
@@ -485,27 +501,23 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
     # 4. Parquet 归档 + factor.export(raw_factor=..., raw_dtype="float32")
     raw_factor = np.full(panel.shape, np.nan, dtype=np.float64)
     raw_factor[5:] = panel.adj_close[5:] / panel.adj_close[:-5] - 1.0
-    fac_run = cqe.factor.run(raw_factor, panel, horizons=(1, 5), quantiles=2, tz="Asia/Shanghai")
+    fac_run = cqe.factor.run(raw_factor, panel, config=sig_cfg, horizons=(1, 5), quantiles=2)
 
-    dark_report = r_cfg
     bt_bundle = bt_w_run.export(
         tmp_path / "bt_pq",
-        config=cqe.EngineConfig(report=dark_report),
-        data_format="parquet",
+        config=bt_cfg,
         title="Dark BT",
     )
     fac_bundle = fac_run.export(
         tmp_path / "fac_pq",
-        config=cqe.EngineConfig(report=dark_report),
-        data_format="parquet",
+        config=bt_cfg,
         raw_factor=raw_factor,
         raw_dtype="float32",
         title="Dark Fac",
     )
     trig_bundle = trig_run.export(
         tmp_path / "trig_pq",
-        config=cqe.EngineConfig(report=dark_report),
-        data_format="parquet",
+        config=bt_cfg,
         title="Dark Trig",
     )
 
@@ -522,10 +534,9 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
         assert 'class="theme-dark"' in html
         assert "<svg" in html and "http://" not in html and "https://" not in html
 
-    eng_cfg = cqe.EngineConfig(backtest=bt_cfg, report=dark_report)
     eng_json = tmp_path / "engine.json"
-    eng_cfg.to_json(eng_json)
-    assert cqe.EngineConfig.from_file(eng_json) == eng_cfg
+    bt_cfg.to_json(eng_json)
+    assert cqe.EngineConfig.from_file(eng_json) == bt_cfg
 
 
 def test_end_to_end_yaml_multisource_sop(tmp_path: Path, monkeypatch):
@@ -650,12 +661,12 @@ report:
         weights = cqe.backtest.top_k_weights(score, k=2, rebalance_every=5)
 
         bt = cqe.backtest.weights(
-            weights, panel, config=cfg.backtest, name=f"{strategy_name}/{src_name}"
+            weights, panel, config=cfg, name=f"{strategy_name}/{src_name}"
         )
-        bt.analyze(config=cfg.report)
+        # 默认直写 cfg.report.dir；多源比对时显式指定分源子目录避免互相覆盖（首次 export 自动按 cfg.report 算指标）
+        files = bt.export(out_root / src_name, config=cfg)
         assert bt.metrics.tz == "Asia/Shanghai"
-        files = bt.export(config=cfg)
-        assert files["markdown"].parent == out_root / strategy_name / src_name
+        assert files["markdown"].parent == out_root / src_name
         assert files["equity"].suffix == ".parquet"
         payload = json.loads(files["json"].read_text(encoding="utf-8"))
         assert payload["metadata"]["version"]["schema"] == "1.0"
@@ -667,4 +678,4 @@ report:
     assert set(summaries.keys()) == {"qmt", "baostock"}
     assert summaries["qmt"]["n_steps"] == n_steps
     assert summaries["baostock"]["n_steps"] == n_steps
-    assert pl.read_parquet(out_root / strategy_name / "qmt" / "equity.parquet").height == n_steps
+    assert pl.read_parquet(out_root / "qmt" / "equity.parquet").height == n_steps

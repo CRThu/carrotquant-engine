@@ -177,13 +177,15 @@ class TestBacktestWeights:
 
         res = cqe.backtest.weights(
             w, panel,
-            config=cqe.BacktestConfig(
-                initial_cash=100_000.0,
-                matching_mode="open",
-                commission_rate=0.0,
-                slippage=0.0,
-                max_volume_ratio=0.0,
-                enable_t1=True,
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(
+                    initial_cash=100_000.0,
+                    matching_mode="open",
+                    commission_rate=0.0,
+                    slippage=0.0,
+                    max_volume_ratio=0.0,
+                    enable_t1=True,
+                )
             ),
         ).result
         # t=0: 无交易；t=1: 执行 w[0] 买 A 10000 股；t=2: w[1] 全 NaN 维持持仓；
@@ -223,7 +225,7 @@ class TestBacktestWeights:
         # 各类非法输入 Fail-Fast
         with pytest.raises(TypeError, match="Panel"):
             cqe.backtest.weights(over_w, "not_panel")  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="BacktestConfig"):
+        with pytest.raises(TypeError, match="EngineConfig"):
             cqe.backtest.weights(over_w, panel, config="bad")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="initial_cash"):
             cqe.BacktestConfig(initial_cash=0.0)
@@ -260,7 +262,9 @@ class TestBacktestWeights:
             else:
                 w[t, 5:] = 0.2
 
-        res = cqe.backtest.weights(w, panel, config=cqe.BacktestConfig(enable_t1=True)).result
+        res = cqe.backtest.weights(
+            w, panel, config=cqe.EngineConfig(backtest=cqe.BacktestConfig(enable_t1=True))
+        ).result
         assert res.n_trades > 320
         assert res.benchmark is not None
         assert res.trades.height == res.n_trades
@@ -275,8 +279,10 @@ class TestBacktestWeights:
         # close 模式：t=0 买成功；t=2 尝试清仓但 can_sell[2]=False 被拦；t=3 清仓成功
         r2 = cqe.backtest.weights(
             w2, p2,
-            config=cqe.BacktestConfig(
-                matching_mode="close", commission_rate=0.0, slippage=0.0
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(
+                    matching_mode="close", commission_rate=0.0, slippage=0.0
+                )
             ),
         ).result
         assert r2.positions_history is not None
@@ -335,11 +341,13 @@ class TestBacktestWeights:
         r_nan_c = cqe.backtest.weights(
             np.array([[1.0], [1.0], [1.0]]),
             p_nan_c,
-            config=cqe.BacktestConfig(
-                initial_cash=100_000.0,
-                matching_mode="open",
-                commission_rate=0.0,
-                slippage=0.0,
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(
+                    initial_cash=100_000.0,
+                    matching_mode="open",
+                    commission_rate=0.0,
+                    slippage=0.0,
+                )
             ),
         ).result
         np.testing.assert_allclose(r_nan_c.equity_curve, [100_000.0, 100_000.0, 100_000.0])
@@ -348,11 +356,13 @@ class TestBacktestWeights:
         r_t0 = cqe.backtest.weights(
             np.array([[1.0], [0.0], [1.0], [0.0]]),
             p2,
-            config=cqe.BacktestConfig(
-                matching_mode="close",
-                enable_t1=False,
-                commission_rate=0.0,
-                slippage=0.0,
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(
+                    matching_mode="close",
+                    enable_t1=False,
+                    commission_rate=0.0,
+                    slippage=0.0,
+                )
             ),
         ).result
         assert r_t0.positions_history is not None
@@ -461,13 +471,15 @@ class TestDualRouteParityAndBarContext:
         weights = cqe.backtest.top_k_weights(scores, k=3, rebalance_every=3)
         weights[15, :] = 0.0  # 强制全清仓
 
-        common_cfg = cqe.BacktestConfig(
-            initial_cash=500_000.0,
-            matching_mode=matching_mode,
-            commission_rate=0.0003,
-            slippage=0.0005,
-            max_volume_ratio=0.1,
-            enable_t1=True,
+        common_cfg = cqe.EngineConfig(
+            backtest=cqe.BacktestConfig(
+                initial_cash=500_000.0,
+                matching_mode=matching_mode,
+                commission_rate=0.0003,
+                slippage=0.0005,
+                max_volume_ratio=0.1,
+                enable_t1=True,
+            )
         )
 
         res_w = cqe.backtest.weights(weights, panel, config=common_cfg).result
@@ -565,7 +577,13 @@ class TestDualRouteParityAndBarContext:
                 ctx.order_target_value(1, 0.0)
 
         res = cqe.backtest.strategy(
-            on_bar, panel, config=cqe.BacktestConfig(initial_cash=100_000.0, matching_mode="open", enable_t1=True)
+            on_bar,
+            panel,
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(
+                    initial_cash=100_000.0, matching_mode="open", enable_t1=True
+                )
+            ),
         ).result
         assert "sh.600000" in observed["ev_all"]
         assert len(observed["ev_sym"]) == 1
@@ -631,7 +649,11 @@ class TestDualRouteParityAndBarContext:
                 ctx.sell(1, 100)
                 ctx.buy(1, 100)  # 反向抵消为 0
 
-        res_co = cqe.backtest.strategy(cancel_and_override, panel, config=cqe.BacktestConfig(matching_mode="open")).result
+        res_co = cqe.backtest.strategy(
+            cancel_and_override,
+            panel,
+            config=cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode="open")),
+        ).result
         assert res_co.positions_history is not None
         assert res_co.positions_history[1, 0] == 0.0
         assert res_co.positions_history[1, 1] == 200.0
@@ -653,9 +675,13 @@ class TestDualRouteParityAndBarContext:
         # close 模式：t=0(Day1 09:30) 买；t=1(Day1 09:31) 尝试清仓 -> 同日 T+1 拦截；
         # t=2(Day1 09:32) 仍同日 -> 拦截；t=3(Day2 09:30) 跨日解冻 -> 清仓成功
         w = np.array([[1.0], [0.0], [0.0], [0.0]])
-        cfg_t1 = cqe.BacktestConfig(
-            matching_mode="close", enable_t1=True,
-            commission_rate=0.0, slippage=0.0,
+        cfg_t1 = cqe.EngineConfig(
+            backtest=cqe.BacktestConfig(
+                matching_mode="close",
+                enable_t1=True,
+                commission_rate=0.0,
+                slippage=0.0,
+            )
         )
         r_w = cqe.backtest.weights(w, panel, config=cfg_t1).result
         assert r_w.positions_history is not None
@@ -687,7 +713,7 @@ class TestDualRouteParityAndBarContext:
         )
         w = np.array([[0.5]])
         for mode in ("open", "close"):
-            cfg_m = cqe.BacktestConfig(matching_mode=mode)
+            cfg_m = cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode=mode))
             rw = cqe.backtest.weights(w, panel, config=cfg_m).result
             seen_nan = []
 
@@ -708,7 +734,7 @@ class TestDualRouteParityAndBarContext:
         weights = cqe.backtest.top_k_weights(rng.standard_normal(panel.shape), k=2, rebalance_every=3)
         weights[9, :] = 0.0
 
-        cfg_open = cqe.BacktestConfig(matching_mode="open")
+        cfg_open = cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode="open"))
         res_w = cqe.backtest.weights(weights, panel, config=cfg_open).result
         res_s = cqe.backtest.strategy(
             lambda ctx: ctx.order_target_weights(weights[ctx.step]),
@@ -761,12 +787,14 @@ class TestCorporateActionConfigAndGuards:
             close=raw_p,
             adj_factors=factors,
         )
-        cfg = cqe.BacktestConfig(
-            initial_cash=20_000.0,
-            matching_mode="open",
-            commission_rate=0.0,
-            slippage=0.0,
-            enable_t1=True,
+        cfg = cqe.EngineConfig(
+            backtest=cqe.BacktestConfig(
+                initial_cash=20_000.0,
+                matching_mode="open",
+                commission_rate=0.0,
+                slippage=0.0,
+                enable_t1=True,
+            )
         )
         # t=0 发出满仓信号 -> t=1 开盘以 20 元买 1000 股 -> t=3 除权自动扩股至 2000 股（净值仍为 20,000）
         # -> t=3 发出清仓信号 -> t=4 开盘以 11 元卖 2000 股得 22,000（真实盈利 +2,000）
@@ -816,12 +844,13 @@ class TestCorporateActionConfigAndGuards:
         assert pos[0] == 0.0
 
     def test_backtest_config_ssot_and_strategy_overweight_guards(self):
-        cfg = cqe.BacktestConfig.from_dict(
+        cfg_bt = cqe.BacktestConfig.from_dict(
             {"initial_cash": 500_000.0, "freq": "1w", "tz": "Asia/Shanghai", "enable_t1": False}
         )
-        assert cfg.to_dict()["freq"] == "1w"
+        assert cfg_bt.to_dict()["freq"] == "1w"
         with pytest.raises(ValueError, match="未知配置键"):
             cqe.BacktestConfig.from_dict({"unknown_param": 1})
+        cfg = cqe.EngineConfig(backtest=cfg_bt)
 
         panel = _make_panel(n_steps=6, n_symbols=3)
         # BarContext.cash / portfolio_value 在 open 与 close 模式下均准确暴露
@@ -856,7 +885,9 @@ class TestCorporateActionConfigAndGuards:
             ctx.order_target_percent(0, 0.6)
             ctx.order_target_percent(1, 0.6)
 
-        cfg_close = cqe.BacktestConfig.from_dict({**cfg.to_dict(), "matching_mode": "close"})
+        cfg_close = cqe.EngineConfig(
+            backtest=cqe.BacktestConfig.from_dict({**cfg_bt.to_dict(), "matching_mode": "close"})
+        )
         with pytest.raises(ValueError, match="目标权重总和"):
             cqe.backtest.strategy(multi_overweight, panel, config=cfg_close)
 
@@ -884,12 +915,14 @@ class TestCorporateActionConfigAndGuards:
         weights = np.full((4, 2), np.nan)
         weights[0] = [0.5, 0.0]
         weights[1] = [np.nan, 0.25]
-        cfg = cqe.BacktestConfig(
-            initial_cash=100_000.0,
-            matching_mode="open",
-            commission_rate=0.0,
-            slippage=0.0,
-            enable_t1=False,
+        cfg = cqe.EngineConfig(
+            backtest=cqe.BacktestConfig(
+                initial_cash=100_000.0,
+                matching_mode="open",
+                commission_rate=0.0,
+                slippage=0.0,
+                enable_t1=False,
+            )
         )
         res_w = cqe.backtest.weights(weights, panel, config=cfg).result
         # t=0: 100k, t=1: 100k, t=2 (停牌除权): 严格 100k, t=3 (复牌 10.5, 5000股=52.5k + 25k + 25k = 102.5k)
@@ -923,9 +956,15 @@ class TestCorporateActionConfigAndGuards:
             slippage=0.0,
             enable_t1=True,
         )
-        res_utc = cqe.backtest.weights(weights, panel, config=cqe.BacktestConfig(**base, tz="UTC")).result
+        res_utc = cqe.backtest.weights(
+            weights,
+            panel,
+            config=cqe.EngineConfig(backtest=cqe.BacktestConfig(**base, tz="UTC")),
+        ).result
         res_cst = cqe.backtest.weights(
-            weights, panel, config=cqe.BacktestConfig(**base, tz="Asia/Shanghai")
+            weights,
+            panel,
+            config=cqe.EngineConfig(backtest=cqe.BacktestConfig(**base, tz="Asia/Shanghai")),
         ).result
         # UTC 在 step=1 已清仓；Asia/Shanghai 在 step=1 仍持仓，step=2 才清仓
         assert res_utc.positions_history[1, 0] == 0.0
@@ -941,9 +980,9 @@ class TestCorporateActionConfigAndGuards:
             cqe.BacktestConfig.from_dict(["not", "a", "dict"])  # type: ignore[arg-type]
 
         panel = _make_panel(n_steps=4, n_symbols=2)
-        with pytest.raises(TypeError, match="BacktestConfig"):
+        with pytest.raises(TypeError, match="EngineConfig"):
             cqe.backtest.weights(np.full((4, 2), np.nan), panel, config={"freq": "1d"})  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="BacktestConfig"):
+        with pytest.raises(TypeError, match="EngineConfig"):
             cqe.backtest.strategy(lambda ctx: None, panel, config={"freq": "1d"})  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="有限非负实数"):
             cqe.backtest.strategy(lambda ctx: ctx.buy(0, True), panel)  # type: ignore[arg-type]

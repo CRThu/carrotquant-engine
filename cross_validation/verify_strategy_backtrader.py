@@ -25,7 +25,9 @@ import polars as pl
 
 from cq.engine import (
     BacktestConfig,
+    EngineConfig,
     Panel,
+    ReportConfig,
     backtest,
 )
 
@@ -287,22 +289,25 @@ def run_strategy_backtrader_verification(ds: SampleDataset) -> VerificationSuite
     bt_feeds = _build_bt_feeds(ds)
 
     for mode in ("open", "close"):
-        cfg = BacktestConfig(
-            initial_cash=1_000_000.0,
-            matching_mode=mode,
-            commission_rate=0.0003,
-            slippage=0.0005,
-            max_volume_ratio=1.0,
-            enable_t1=False,
-            freq="1d",
-            tz="Asia/Shanghai",
+        cfg = EngineConfig(
+            backtest=BacktestConfig(
+                initial_cash=1_000_000.0,
+                matching_mode=mode,
+                commission_rate=0.0003,
+                slippage=0.0005,
+                max_volume_ratio=1.0,
+                enable_t1=False,
+                freq="1d",
+                tz="Asia/Shanghai",
+            ),
+            report=ReportConfig(risk_free_rate=0.02),
         )
         cq_adj_run = backtest.weights(weights, panel_adj, config=cfg)
         cq_adj = cq_adj_run.result
-        cq_adj_m = cq_adj_run.analyze(risk_free_rate=0.02)
+        cq_adj_m = cq_adj_run.analyze(config=cfg)
         cq_raw_run = backtest.weights(weights, panel_raw, config=cfg)
         cq_raw = cq_raw_run.result
-        cq_raw_m = cq_raw_run.analyze(risk_free_rate=0.02)
+        cq_raw_m = cq_raw_run.analyze(config=cfg)
 
         bt_out = _run_bt(bt_feeds, ds.symbols, weights, mode)
         bt_eq = bt_out["equity_curve"]

@@ -2,7 +2,7 @@
 报表公共配置、格式化、JSON 信封与多 Tab 交互式离线 HTML 文档骨架 (cq.engine.report.common)
 
 单点维护：
-- `ReportConfig`（主/子节点联动开关，支持 JSON/YAML 序列化复用）
+- `resolve_report_config` / `resolve_export_options`（消费 `cq.engine.config.ReportConfig`）
 - 数值格式化 `_fmt`、安全文本/表格写盘 `_write_text` / `_write_dataframe`（CSV / JSON / Parquet）
 - 统一 JSON 摘要信封 `_dump_json`（strict `allow_nan=False`）
 - 离线单文件多 Tab HTML 骨架（Light/Dark 主题切换、双栏网格、异常徽章、零依赖原生 JS 交互）
@@ -18,7 +18,6 @@ import polars as pl
 
 from cq.engine.config import (
     EXPORT_SUMMARY_FORMATS,
-    EngineConfig,
     ReportConfig,
     _validate_optional_str,
 )
@@ -42,43 +41,27 @@ def resolve_report_config(config: Optional[ReportConfig]) -> ReportConfig:
 
 def resolve_export_options(
     directory: Optional[Union[str, Path]],
-    config: Optional[EngineConfig],
-    data_format: Optional[DataFormat],
+    config: Optional[ReportConfig],
     *,
     name: Optional[str],
     run_name: Optional[str],
-    default_subdir: str,
 ) -> Tuple[Path, ReportConfig, DataFormat, Optional[str]]:
     """
     统一解析 Run.export() 参数（DRY SSOT）：
-    - `config` 仅接收 `EngineConfig` 或 `None`；
-    - 显式 `directory` 直接作为落盘目录；未传时由 `config.report.dir / (name 或 run_name 或 default_subdir)` 拼出。
+    - `config` 接收 `ReportConfig` 或 `None`（顶层门面负责解包 `EngineConfig`）；
+    - `data_format` 唯一取自 `report_cfg.data_format`；
+    - 显式 `directory` 优先；未传时直接落盘至 `report_cfg.dir`（`name` 仅作元数据与标题，不拼接子目录）。
     """
     effective_name = (
         _validate_optional_str(name, "name") if name is not None else run_name
     )
-    if config is None:
-        report_cfg = ReportConfig()
-    elif isinstance(config, EngineConfig):
-        report_cfg = config.report
-    else:
-        raise TypeError(
-            f"config 必须为 EngineConfig 或 None，实际为 {type(config).__name__}。"
-        )
+    report_cfg = resolve_report_config(config)
 
-    final_data_format: DataFormat = (
-        report_cfg.data_format if data_format is None else data_format
-    )
+    final_data_format: DataFormat = report_cfg.data_format
     if directory is not None:
         out_dir = Path(directory)
     elif report_cfg.dir is not None:
-        subdir = effective_name if effective_name is not None else default_subdir
-        subdir_path = Path(subdir)
-        if subdir_path.is_absolute() or ".." in subdir_path.parts:
-            raise ValueError(
-                f"name 必须为相对子路径且不能包含 '..'，实际为 {subdir!r}。"
-            )
-        out_dir = Path(report_cfg.dir) / subdir_path
+        out_dir = Path(report_cfg.dir)
     else:
         raise ValueError(
             "未指定导出目录：请传入 directory 参数或在 ReportConfig.dir 中配置。"

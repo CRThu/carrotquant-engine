@@ -36,27 +36,26 @@ print(fac.to_markdown(title="5D Momentum"))
 
 score = mom5(panel)
 weights = cqe.backtest.top_k_weights(score, k=10, rebalance_every=5)
-bt = cqe.backtest.weights(weights, panel, config=cqe.BacktestConfig(initial_cash=1_000_000.0))
+bt = cqe.backtest.weights(weights, panel, config=cqe.EngineConfig(backtest=cqe.BacktestConfig(initial_cash=1_000_000.0)))
 print(bt.to_markdown(title="Momentum Top-10"))
 ```
 
-### 场景 B：长期策略迭代（标准 `research.yaml` + 复用策略）
+### 场景 B：策略版本自包含（`research.yaml` + 代码 + `./report/`）
 
-外部单点维护一份 3 段 `research.yaml`（`data` / `backtest` / `report`），策略脚本只写逻辑，换源、加表或调整报表导出格式无需改策略代码：
+每个策略版本目录独立维护一份 3 段 `research.yaml`（`data` / `backtest` / `report`，`report.dir: ./report`），代码、配置与报告三者内聚，换源、改区间或调参数无需改策略逻辑：
 
 ```python
 import cq.engine as cqe
 
-STRATEGY_NAME = "ma_top10"
-cfg = cqe.load_config()  # 优先传参，默认读环境变量 CQENGINE_CONFIG
+STRATEGY_NAME = "v1_ma_top10"
+cfg = cqe.load_config("research.yaml")
 
 panel = cqe.load_panel(cfg, table="ashare.kline.1d", adj_factor="ashare.adj_factor")
 can_buy, can_sell = cqe.infer_limit_masks(panel)
 panel = panel.with_tradable(can_buy=can_buy, can_sell=can_sell)
 
-bt = cqe.backtest.weights(weights, panel, config=cfg.backtest, name=STRATEGY_NAME)
-bt.analyze(config=cfg.report)
-bt.export(config=cfg)  # 自动写入 report.dir / "ma_top10"
+bt = cqe.backtest.weights(weights, panel, config=cfg, name=STRATEGY_NAME)
+bt.export(config=cfg)  # 自动按 cfg.report 计算指标并直接写入 ./report/
 ```
 
 完整可复制的 `research.yaml` 模板与三种工作流 SOP 见 [`skills/cqengine/SKILL.md`](skills/cqengine/SKILL.md)。

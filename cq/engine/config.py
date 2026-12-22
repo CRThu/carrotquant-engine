@@ -367,6 +367,15 @@ class EngineConfig(_SerializableConfig):
         return cls(**kwargs)
 
 
+def _validate_engine_config(config: Optional["EngineConfig"]) -> Optional["EngineConfig"]:
+    """顶层入口统一校验 EngineConfig（SSOT：None 透传，非 EngineConfig 立即抛 TypeError）"""
+    if config is not None and not isinstance(config, EngineConfig):
+        raise TypeError(
+            f"config 必须为 EngineConfig 实例或 None，实际为 {type(config).__name__}。"
+        )
+    return config
+
+
 def load_config(
     path: Optional[Union[str, Path]] = None,
     *,

@@ -131,7 +131,7 @@ def test_strategy_chaos_anti_lookahead(matching_mode: str):
         for i in range(ctx.n_symbols):
             ctx.order_target_percent(i, 0.8 if i == best else 0.0)
 
-    cfg = cqe.BacktestConfig(matching_mode=matching_mode)
+    cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode=matching_mode))
     r_clean = cqe.backtest.strategy(strat, panel, config=cfg).result
     r_chaos = cqe.backtest.strategy(strat, chaos_panel, config=cfg).result
 
@@ -162,7 +162,7 @@ def test_weights_chaos_anti_lookahead(matching_mode: str):
     w_clean = make_weights(panel)
     w_chaos = make_weights(chaos_panel)
 
-    cfg = cqe.BacktestConfig(matching_mode=matching_mode)
+    cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode=matching_mode))
     r_clean = cqe.backtest.weights(w_clean, panel, config=cfg).result
     r_chaos = cqe.backtest.weights(w_chaos, chaos_panel, config=cfg).result
 
@@ -198,7 +198,7 @@ def test_open_mode_execution_does_not_peek_intraday_close():
     w[0] = [0.5, 0.0]
     w[1] = [np.nan, 0.5]
 
-    cfg = cqe.BacktestConfig(matching_mode="open")
+    cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode="open"))
     r1 = cqe.backtest.weights(w, p1, config=cfg).result
     r2 = cqe.backtest.weights(w, p2, config=cfg).result
 
@@ -285,7 +285,7 @@ def test_open_mode_suspended_ex_div_does_not_peek_intraday_close():
     w[0] = [0.5, 0.0]
     w[1] = [np.nan, 0.25]
 
-    cfg = cqe.BacktestConfig(matching_mode="open")
+    cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode="open"))
     r1 = cqe.backtest.weights(w, p1, config=cfg).result
     r2 = cqe.backtest.weights(w, p2, config=cfg).result
     assert r1.cash_curve[2] == r2.cash_curve[2]

@@ -8,6 +8,8 @@ import polars as pl
 import pytest
 
 from cq.engine import (
+    BacktestConfig,
+    EngineConfig,
     EventTable,
     FactorResult,
     FieldTable,
@@ -368,7 +370,13 @@ class TestAnalyzeFactor:
         sig = np.full(panel.shape, np.nan, dtype=np.float64)
         sig[:-2] = panel.adj_open[2:] / panel.adj_open[1:-1] - 1.0
 
-        run = factor.run(sig, panel, horizons=(1, 5), quantiles=5, entry="open")
+        run = factor.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="open")),
+            horizons=(1, 5),
+            quantiles=5,
+        )
         res = run.result
         assert isinstance(res, FactorResult)
         assert not hasattr(res, "triggers")
@@ -430,8 +438,20 @@ class TestAnalyzeFactor:
         )
         sig = np.tile(np.array([1.0, 2.0, 3.0, 4.0]), (5, 1))
 
-        res_open = factor.run(sig, panel, horizons=(1,), quantiles=2, entry="open").result
-        res_close = factor.run(sig, panel, horizons=(1,), quantiles=2, entry="close").result
+        res_open = factor.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="open")),
+            horizons=(1,),
+            quantiles=2,
+        ).result
+        res_close = factor.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+            quantiles=2,
+        ).result
 
         assert res_open.ic_series[1][0] == pytest.approx(1.0, abs=1e-12)
         assert res_close.ic_series[1][0] == pytest.approx(-1.0, abs=1e-12)
@@ -530,13 +550,23 @@ class TestAnalyzeFactor:
 
         # 过滤不可买后，仅剩 a/b/c，其收益 [0.3, 0.2, 0.1] 与信号 [1, 2, 3] 严格负相关 (-1.0)
         res_filtered = factor.run(
-            sig, panel, horizons=(1,), quantiles=2, entry="open", respect_tradable=True
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="open")),
+            horizons=(1,),
+            quantiles=2,
+            respect_tradable=True,
         ).result
         assert res_filtered.ic_series[1][0] == pytest.approx(-1.0, abs=1e-12)
 
         # 关闭过滤时，d 的 +100% 拉正相关性
         res_raw = factor.run(
-            sig, panel, horizons=(1,), quantiles=2, entry="open", respect_tradable=False
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="open")),
+            horizons=(1,),
+            quantiles=2,
+            respect_tradable=False,
         ).result
         assert res_raw.ic_series[1][0] > 0.5
 
@@ -559,7 +589,13 @@ class TestAnalyzeFactor:
                 [1.0, 2.0, 3.0, 4.0],
             ]
         )
-        res = factor.run(sig, panel, horizons=(1, 10), quantiles=2, entry="close").result
+        res = factor.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1, 10),
+            quantiles=2,
+        ).result
         assert np.isnan(res.ic_series[1][4])
         # h=10 >= T=6 -> 无有效截面
         assert res.ic_summary[10]["n_obs"] == 0.0
@@ -589,7 +625,11 @@ class TestAnalyzeFactor:
         # 5 个标的中 4 个并列 0.0 -> 5 分桶必然出现空桶并触发诊断告警
         sig_ties = np.tile(np.array([0.0, 0.0, 0.0, 0.0, 2.0]), (5, 1))
         res_ties = factor.run(
-            sig_ties, panel, horizons=(3, 1), quantiles=5, entry="close"
+            sig_ties,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(3, 1),
+            quantiles=5,
         ).result
         assert res_ties.horizons == (1, 3)
         assert any("空分组桶" in w for w in res_ties.warnings)
@@ -601,7 +641,11 @@ class TestAnalyzeFactor:
         # 严格单调排名下 Top(e) - Bottom(a) = -3.5 < -1.0 -> 净值归零不翻正
         sig_ls = np.tile(np.array([1.0, 2.0, 3.0, 4.0, 5.0]), (5, 1))
         res_ls = factor.run(
-            sig_ls, panel, horizons=(1,), quantiles=5, entry="close"
+            sig_ls,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+            quantiles=5,
         ).result
         assert np.all(res_ls.long_short_cum_returns >= 0.0)
         assert res_ls.long_short_cum_returns[-1] == 0.0
@@ -610,7 +654,13 @@ class TestAnalyzeFactor:
         # 显式拆分为 analyze_factor 后，{-1, 0, 1} 三档打分因子不会被误判为离散触发
         panel = _make_panel(n_steps=10, n_symbols=6, seed=11)
         ternary = np.tile(np.array([-1.0, -1.0, 0.0, 0.0, 1.0, 1.0]), (10, 1))
-        res = factor.run(ternary, panel, horizons=(1,), quantiles=3, entry="close").result
+        res = factor.run(
+            ternary,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+            quantiles=3,
+        ).result
         assert isinstance(res, FactorResult)
         assert res.ic_summary[1]["n_obs"] == 9.0
 
@@ -666,7 +716,12 @@ class TestAnalyzeTriggers:
         sig[0, 0] = 1.0   # Long s0
         sig[0, 1] = -1.0  # Short s1
 
-        run = trigger.run(sig, panel, horizons=(2,), entry="open")
+        run = trigger.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="open")),
+            horizons=(2,),
+        )
         res = run.result
         assert isinstance(res, TriggerResult)
         assert not hasattr(res, "ic_summary")
@@ -723,14 +778,26 @@ class TestAnalyzeTriggers:
         sig[0, 1] = -1.0
         sig[3, 0] = 1.0  # 末步无 t+1 开盘
 
-        res_filtered = trigger.run(sig, panel, horizons=(1,), entry="open", respect_tradable=True).result
+        res_filtered = trigger.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="open")),
+            horizons=(1,),
+            respect_tradable=True,
+        ).result
         assert res_filtered.total_triggers == 0
         assert res_filtered.triggers.height == 0
         assert res_filtered.horizon_stats[1]["n_triggers"] == 0.0
         assert any("无有效离散触发信号" in w for w in res_filtered.warnings)
 
         # 关闭过滤时，t=0 两条触发均有效，末步 t=3 仍被正确排除
-        res_unfiltered = trigger.run(sig, panel, horizons=(1,), entry="open", respect_tradable=False).result
+        res_unfiltered = trigger.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="open")),
+            horizons=(1,),
+            respect_tradable=False,
+        ).result
         assert res_unfiltered.total_triggers == 2
         assert res_unfiltered.horizon_stats[1]["mean_return"] == pytest.approx(0.20, abs=1e-12)
 
@@ -748,7 +815,12 @@ class TestAnalyzeTriggers:
         panel = Panel(dates=dates, symbols=symbols, open=prices, high=prices, low=prices, close=prices)
         sig = np.array([[True, True], [False, False], [False, False], [False, False]])
 
-        res = trigger.run(sig, panel, horizons=(1,), entry="close").result
+        res = trigger.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+        ).result
         assert isinstance(res, TriggerResult)
         st = res.horizon_stats[1]
         assert st["win_rate"] == pytest.approx(0.5)
@@ -787,14 +859,24 @@ class TestAnalyzeTriggers:
         # 仅做多 gap_up -> MAE 必须为 0.0（不能为 +0.10），MFE=+0.20
         sig_up = np.zeros((4, 3))
         sig_up[0, 0] = 1.0
-        res_up = trigger.run(sig_up, panel, horizons=(1,), entry="close").result
+        res_up = trigger.run(
+            sig_up,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+        ).result
         assert res_up.horizon_stats[1]["avg_mae"] == pytest.approx(0.0, abs=1e-12)
         assert res_up.horizon_stats[1]["avg_mfe"] == pytest.approx(0.20, abs=1e-12)
 
         # 仅做多 gap_down -> MFE 必须为 0.0（不能为 -0.10），MAE=-0.20，全亏 profit_factor=0.0
         sig_dn = np.zeros((4, 3))
         sig_dn[0, 1] = 1.0
-        res_dn = trigger.run(sig_dn, panel, horizons=(1,), entry="close").result
+        res_dn = trigger.run(
+            sig_dn,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+        ).result
         assert res_dn.horizon_stats[1]["avg_mfe"] == pytest.approx(0.0, abs=1e-12)
         assert res_dn.horizon_stats[1]["avg_mae"] == pytest.approx(-0.20, abs=1e-12)
         assert res_dn.horizon_stats[1]["profit_factor"] == pytest.approx(0.0, abs=1e-12)
@@ -802,7 +884,12 @@ class TestAnalyzeTriggers:
         # 全平（收益为 0）-> profit_factor 为 NaN，Markdown 渲染 N/A
         sig_flat = np.zeros((4, 3))
         sig_flat[0, 2] = 1.0
-        run_flat = trigger.run(sig_flat, panel, horizons=(1,), entry="close")
+        run_flat = trigger.run(
+            sig_flat,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+        )
         assert np.isnan(run_flat.result.horizon_stats[1]["profit_factor"])
         assert "| N/A |" in run_flat.to_markdown()
 
@@ -822,10 +909,18 @@ class TestAnalyzeTriggers:
             factor.run(np.full(panel.shape, "x"), panel)
         with pytest.raises(TypeError, match="实数或布尔类型"):
             trigger.run(np.ones(panel.shape, dtype=np.complex128), panel)
-        with pytest.raises(ValueError, match="entry"):
-            factor.run(ok_sig, panel, entry="mid")  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="entry"):
-            trigger.run(ok_sig, panel, entry="mid")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="matching_mode"):
+            factor.run(
+                ok_sig,
+                panel,
+                config=EngineConfig(backtest=BacktestConfig(matching_mode="mid")),  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="matching_mode"):
+            trigger.run(
+                ok_sig,
+                panel,
+                config=EngineConfig(backtest=BacktestConfig(matching_mode="mid")),  # type: ignore[arg-type]
+            )
         with pytest.raises(ValueError, match="quantiles"):
             factor.run(ok_sig, panel, quantiles=1)
         with pytest.raises(ValueError, match="horizons 不能为空"):
@@ -871,8 +966,20 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
         fwd1[:-1] = panel.adj_close[1:] / panel.adj_close[:-1] - 1.0
         sig = fwd1 + rng.normal(0.0, 0.02, size=panel.shape)
 
-        res_d = factor.run(sig, panel, horizons=(1, 2), quantiles=4, freq="1d").result
-        res_w = factor.run(sig, panel, horizons=(1, 2), quantiles=4, freq="1w").result
+        res_d = factor.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(freq="1d")),
+            horizons=(1, 2),
+            quantiles=4,
+        ).result
+        res_w = factor.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(freq="1w")),
+            horizons=(1, 2),
+            quantiles=4,
+        ).result
         assert np.isfinite(res_d.ic_summary[1]["icir"])
         assert np.isfinite(res_d.ic_summary[1]["ic_t_stat"])
         # 周频夏普与日频夏普之比应精确等于 sqrt(52 / 252)
@@ -885,7 +992,13 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
         panel = _make_panel(n_steps=30, n_symbols=6, seed=19)
         sig = np.full(panel.shape, np.nan)
         sig[2:] = panel.adj_close[2:] / panel.adj_close[:-2] - 1.0
-        res = factor.run(sig, panel, horizons=(1, 5), quantiles=3, tz="Asia/Shanghai").result
+        res = factor.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(tz="Asia/Shanghai")),
+            horizons=(1, 5),
+            quantiles=3,
+        ).result
 
         assert 1 in res.top_excess_summary and 5 in res.top_excess_summary
         assert np.isfinite(res.top_excess_summary[1]["mean"])
@@ -935,7 +1048,12 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
         sig = np.zeros((9, 1), dtype=np.float64)
         sig[[0, 1, 2, 3, 6], 0] = 1.0
 
-        run = trigger.run(sig, panel, horizons=(1, 2), entry="close", tz="UTC")
+        run = trigger.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close", tz="UTC")),
+            horizons=(1, 2),
+        )
         res = run.result
         st1 = res.horizon_stats[1]
         assert st1["mean_return"] == pytest.approx(0.06, abs=1e-12)
@@ -989,5 +1107,11 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
         )
         panel = Panel(dates=dates, symbols=["s0", "s1"], open=close, high=close, low=close, close=close)
         sig = np.tile(np.array([1.0, 2.0]), (4, 1))
-        res = factor.run(sig, panel, horizons=(1,), quantiles=2, entry="close").result
+        res = factor.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+            quantiles=2,
+        ).result
         assert res.long_short_summary[1]["max_drawdown"] == pytest.approx(-0.20, abs=1e-12)

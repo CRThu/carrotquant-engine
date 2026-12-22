@@ -18,7 +18,7 @@
 | 执行期权益估值 | 无未来回退 | `"open"` 模式下，持仓估值优先取 `open[t]`，缺失/停牌回退 `ffill_close[t-1]`（绝不偷看 `close[t]`）；`"close"` 模式优先取 `close[t]`，回退 `ffill_close[t]`；若历史收盘均缺失则回退至持仓成本 `avg_costs`，杜绝假净值暴跌。 |
 | 执行顺序 | 先卖后买 | 同 Bar 内先执行所有卖出/减仓释放现金，再按 `sym_idx` 升序执行买入/加仓。 |
 | 费率与滑点 | 万三 / 万二 | 双边等率 `commission_rate=0.0003`、`slippage=0.0002`（买加卖减）。极小额卖出若费用超过账户现金与卖出所得之和，实收费用封顶为 `cash + notional` 以保证现货现金非负。 |
-| `enable_t1` / `tz` | `True` / `"UTC"` | 按 `tz` 时区自然日切换解冻 `available_positions[:] = positions[:]`，日内分钟线当日买入严格受 T+1 限制，次日可卖。 |
+| `enable_t1` / `tz` | `True` / `None` | 按 `tz` 时区自然日切换解冻 `available_positions[:] = positions[:]`（`tz=None` 时沿用 `Panel.tz`，缺失才 `"UTC"`）；日内分钟线当日买入严格受 T+1 限制，次日可卖。 |
 | `freq` / `BacktestConfig` | `"1d"` | 全部回测参数统一收口于 `BacktestConfig` 单入口（支持 `from_dict`/`from_json`/`from_yaml`/`from_file`），通过显式 `freq` 指定数据周期（零步长猜测）。 |
 | `can_buy` / `can_sell` | `Panel` 掩码 | 买入校验 `can_buy[t, i]`，卖出校验 `can_sell[t, i]`，支持一字涨跌停非对称成交限制。 |
 | `max_volume_ratio` | `0.1` | 单 Bar 最大成交股数不超过 `volume[t, i] * max_volume_ratio`（`volume == 0` 时不可成交）；若 `Panel.volume` 为 `None` 或设为 `0` 则不限制。 |
@@ -47,13 +47,13 @@ weights = cqe.backtest.top_k_weights(score, k=10, rebalance_every=5, ascending=F
 # 2. 离散/布尔信号 -> 等权目标权重（整行全 NaN 保持 Hold）
 # weights = cqe.backtest.signals_to_weights(signals, max_positions=20)
 
-# 3. 执行回测（缺省使用 BacktestConfig() 默认值；传入 fn(panel) 时默认启用防未来校验），返回 BacktestRun 句柄
-cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open")
+# 3. 执行回测（缺省使用 EngineConfig() 默认值；传入 fn(panel) 时默认启用防未来校验），返回 BacktestRun 句柄
+cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open"))
 bt = cqe.backtest.weights(weights, panel, config=cfg, normalize=False)
 print(bt.result.total_return, bt.result.n_trades, bt.result.total_fees)
 print(bt.result.trades.head())
 print(bt.to_markdown(title="Top-10"))
-bt.export("artifacts/bt", data_format="parquet")
+bt.export("artifacts/bt", config=cqe.EngineConfig(report=cqe.ReportConfig(data_format="parquet")))
 ```
 
 ---
@@ -102,7 +102,7 @@ def on_bar(ctx: cqe.BarContext) -> None:
             if close_now[i] < peak * 0.92 or ma5[i] < ma20[i]:
                 ctx.order_target_percent(i, 0.0)
 
-cfg = cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open")
+cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig(initial_cash=1_000_000.0, matching_mode="open"))
 bt = cqe.backtest.strategy(on_bar, panel, config=cfg)
 print(bt.to_markdown(title="MA Trailing Stop"))
 ```
@@ -113,9 +113,9 @@ print(bt.to_markdown(title="MA Trailing Stop"))
 
 `cqe.backtest.weights` / `cqe.backtest.strategy` 返回 `BacktestRun` 句柄：
 - `bt.result`：底层 `BacktestResult`（下表字段）
-- `bt.metrics`：按默认 `ReportConfig()` 惰性计算并缓存的 `PerformanceMetrics`
-- `bt.analyze(config=..., risk_free_rate=..., benchmark=...)`：使用自定义 `ReportConfig`、`risk_free_rate` 或外部基准重算并缓存绩效
-- `bt.to_markdown(...)` / `bt.to_json(...)` / `bt.to_html(...)` / `bt.export(...)`：自动带入 `result + metrics` 渲染与归档
+- `bt.metrics`：按默认 `ReportConfig()` 计算并缓存的 `PerformanceMetrics`（或沿用此前传入的 `config.report` / 显式 `analyze()` 结果）
+- `bt.analyze(config=..., benchmark=...)`：使用自定义 `EngineConfig` 或外部基准重算并缓存绩效（`risk_free_rate` 统一由 `config.report` 控制）
+- `bt.to_markdown(...)` / `bt.to_json(...)` / `bt.to_html(...)` / `bt.export(...)`：统一只接收 `Optional[EngineConfig]`（未显式调用 `analyze()` 时自动按传入的 `config.report` 计算并缓存指标，显式 `analyze()` 后结果不被覆盖）
 
 ### `BacktestResult` 字段
 

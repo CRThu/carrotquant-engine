@@ -276,7 +276,11 @@ class TestReportsMarkdownAndHtml:
         score = np.full(panel.shape, np.nan)
         score[5:] = panel.adj_close[5:] / panel.adj_close[:-5] - 1.0
         w = cqe.backtest.top_k_weights(score, k=2, rebalance_every=5)
-        bt_run = cqe.backtest.weights(w, panel, config=cqe.BacktestConfig(initial_cash=500_000.0))
+        bt_run = cqe.backtest.weights(
+            w,
+            panel,
+            config=cqe.EngineConfig(backtest=cqe.BacktestConfig(initial_cash=500_000.0)),
+        )
 
         md = bt_run.to_markdown(title="Momentum <Test>")
         assert "## Momentum <Test>" in md
@@ -569,14 +573,16 @@ class TestV21MetricsConfigAndBundles:
         bt_run = cqe.backtest.weights(
             w,
             panel,
-            config=cqe.BacktestConfig(
-                initial_cash=10_000.0,
-                commission_rate=0.0,
-                slippage=0.0,
-                enable_t1=False,
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(
+                    initial_cash=10_000.0,
+                    commission_rate=0.0,
+                    slippage=0.0,
+                    enable_t1=False,
+                )
             ),
         )
-        m_full = bt_run.analyze(config=cqe.ReportConfig())
+        m_full = bt_run.analyze(config=cqe.EngineConfig())
         assert m_full.n_closed_trades == 1
         assert m_full.avg_trade_efficiency == pytest.approx(0.4, abs=1e-12)
         assert m_full.median_trade_efficiency == pytest.approx(0.4, abs=1e-12)
@@ -609,12 +615,14 @@ class TestV21MetricsConfigAndBundles:
         bt_c_run = cqe.backtest.weights(
             w_c,
             panel_c,
-            config=cqe.BacktestConfig(
-                initial_cash=10_000.0,
-                matching_mode="close",
-                commission_rate=0.0,
-                slippage=0.0,
-                enable_t1=False,
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(
+                    initial_cash=10_000.0,
+                    matching_mode="close",
+                    commission_rate=0.0,
+                    slippage=0.0,
+                    enable_t1=False,
+                )
             ),
         )
         assert bt_c_run.metrics.avg_trade_efficiency == pytest.approx(0.4, abs=1e-12)
@@ -624,7 +632,11 @@ class TestV21MetricsConfigAndBundles:
         score = np.full(panel.shape, np.nan)
         score[5:] = panel.adj_close[5:] / panel.adj_close[:-5] - 1.0
         w = cqe.backtest.top_k_weights(score, k=2, rebalance_every=5)
-        bt_run = cqe.backtest.weights(w, panel, config=cqe.BacktestConfig(initial_cash=200_000.0))
+        bt_run = cqe.backtest.weights(
+            w,
+            panel,
+            config=cqe.EngineConfig(backtest=cqe.BacktestConfig(initial_cash=200_000.0)),
+        )
         bt = bt_run.result
         m = bt_run.metrics
 
@@ -644,7 +656,7 @@ class TestV21MetricsConfigAndBundles:
             assert len(year_vals) == 12
 
         # dark 主题全量渲染校验
-        cfg_dark = cqe.ReportConfig(theme="dark")
+        cfg_dark = cqe.EngineConfig(report=cqe.ReportConfig(theme="dark"))
         html_dark = bt_run.to_html(config=cfg_dark)
         assert 'class="theme-dark"' in html_dark
         assert "月度收益热力图" in html_dark
@@ -656,13 +668,15 @@ class TestV21MetricsConfigAndBundles:
         assert "### 分年绩效" in md_full
 
         # Bundle 导出（JSON + Parquet 明细格式 + positions 持仓表 + raw_factor Parquet）
-        bt_bundle = bt_run.export(tmp_path / "bt_json", data_format="json")
+        json_cfg = cqe.EngineConfig(report=cqe.ReportConfig(data_format="json"))
+        pq_cfg = cqe.EngineConfig(report=cqe.ReportConfig(data_format="parquet"))
+        bt_bundle = bt_run.export(tmp_path / "bt_json", config=json_cfg)
         assert pl.read_json(bt_bundle["equity"]).height == 80
         assert pl.read_json(bt_bundle["trades"]).height == bt.n_trades
         assert pl.read_json(bt_bundle["round_trips"]).height == m.n_closed_trades
         assert "positions" in bt_bundle and pl.read_json(bt_bundle["positions"]).height == bt.positions.height
 
-        bt_pq = bt_run.export(tmp_path / "bt_pq", data_format="parquet")
+        bt_pq = bt_run.export(tmp_path / "bt_pq", config=pq_cfg)
         eq_pq = pl.read_parquet(bt_pq["equity"])
         assert eq_pq.height == 80
         assert {"cum_fees", "gross_nav"}.issubset(eq_pq.columns)
@@ -684,7 +698,7 @@ class TestV21MetricsConfigAndBundles:
         # 连续因子 Bundle（Parquet 格式 + 可选 raw_factor 原始长表导出）
         fac_run = cqe.factor.run(score, panel, horizons=(1, 5), quantiles=2)
         fac_bundle = fac_run.export(
-            tmp_path / "fac_pq", data_format="parquet", raw_factor=score
+            tmp_path / "fac_pq", config=pq_cfg, raw_factor=score
         )
         assert set(fac_bundle.keys()) == {"markdown", "json", "html", "series", "raw_factor"}
         fac_env = json.loads(fac_bundle["json"].read_text(encoding="utf-8"))
@@ -696,10 +710,10 @@ class TestV21MetricsConfigAndBundles:
         assert isinstance(fac_env["tables"]["horizons"]["1"]["n_obs"], int)
         assert json.loads(fac_run.to_json())["metadata"]["type"] == "factor"
         # 默认自动保存 raw_factor，显式 save_raw=False 可关闭
-        fac_auto = fac_run.export(tmp_path / "fac_auto", data_format="parquet")
+        fac_auto = fac_run.export(tmp_path / "fac_auto", config=pq_cfg)
         assert "raw_factor" in fac_auto
         assert "raw_factor" not in fac_run.export(
-            tmp_path / "fac_no_raw", data_format="parquet", save_raw=False
+            tmp_path / "fac_no_raw", config=pq_cfg, save_raw=False
         )
         series_pq = pl.read_parquet(fac_bundle["series"])
         assert series_pq.height == 80 and "q1_cum_return" in series_pq.columns
@@ -718,7 +732,7 @@ class TestV21MetricsConfigAndBundles:
         trig_mat[10, 0] = 1.0
         trig_mat[25, 1] = -1.0
         trig_run = cqe.trigger.run(trig_mat, panel, horizons=(1, 5))
-        trig_bundle = trig_run.export(tmp_path / "trig_json", data_format="json")
+        trig_bundle = trig_run.export(tmp_path / "trig_json", config=json_cfg)
         assert set(trig_bundle.keys()) == {"markdown", "json", "html", "series", "triggers"}
         trig_env = json.loads(trig_bundle["json"].read_text(encoding="utf-8"))
         assert set(trig_env.keys()) == {"metadata", "metrics", "tables", "warnings"}
@@ -727,7 +741,7 @@ class TestV21MetricsConfigAndBundles:
         assert trig_env["metadata"]["start"] is not None
         assert json.loads(trig_run.to_json())["metadata"]["type"] == "trigger"
         assert pl.read_json(trig_bundle["triggers"]).height == 2
-        trig_pq = trig_run.export(tmp_path / "trig_pq", data_format="parquet")
+        trig_pq = trig_run.export(tmp_path / "trig_pq", config=pq_cfg)
         assert pl.read_parquet(trig_pq["triggers"]).height == 2
         trig_s_pq = pl.read_parquet(trig_pq["series"])
         assert {"long_count", "short_count"}.issubset(trig_s_pq.columns)
@@ -735,13 +749,6 @@ class TestV21MetricsConfigAndBundles:
         assert int(trig_s_pq["short_count"].sum()) == 1
         # 动态标题：小股票池 (N=4 <= 2*10) 显示“全部 N 只”而非硬编码 Top/Bottom 10
         assert "全部 " in md_full and "Top/Bottom 10" not in md_full
-
-        with pytest.raises(ValueError, match="data_format"):
-            bt_run.export(tmp_path / "bad", data_format="xlsx")  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="data_format"):
-            fac_run.export(tmp_path / "bad_fac", data_format="xlsx")  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="data_format"):
-            trig_run.export(tmp_path / "bad_trig", data_format="xlsx")  # type: ignore[arg-type]
 
         # P1-4: 水平条形图负值标签不向左越界覆盖标的列（x > ml=100）
         from cq.engine.report.svg import svg_bar_chart
@@ -772,7 +779,7 @@ class TestV21MetricsConfigAndBundles:
         assert "<html" in bt_t0.to_html()
 
         # factor / trigger 的 dark 主题全量渲染
-        rc_dark = cqe.ReportConfig(theme="dark")
+        rc_dark = cqe.EngineConfig(report=cqe.ReportConfig(theme="dark"))
         md_fac_dark = fac_run.to_markdown(config=rc_dark)
         assert "### IC / RankIC 与多空统计" in md_fac_dark
         assert "### Top 分组纯多头超额" in md_fac_dark
@@ -829,7 +836,9 @@ class TestV21MetricsConfigAndBundles:
             dates=sh_dates[:3], symbols=["A"], open=px_susp, high=px_susp, low=px_susp, close=px_susp
         )
         bt_susp = cqe.backtest.weights(
-            np.array([[1.0], [1.0], [1.0]]), p_susp, config=cqe.BacktestConfig(matching_mode="open")
+            np.array([[1.0], [1.0], [1.0]]),
+            p_susp,
+            config=cqe.EngineConfig(backtest=cqe.BacktestConfig(matching_mode="open")),
         ).result
         assert bt_susp.execution_stats["blocked_untradable"] >= 1
 
@@ -933,7 +942,7 @@ class TestV21MetricsConfigAndBundles:
         px = np.linspace(10.0, 11.0, 10).reshape(-1, 1) * np.array([[1.0, 1.2]])
         p = cqe.Panel(dates=dates, symbols=["A", "B"], open=px, high=px, low=px, close=px)
         trig_empty = cqe.trigger.run(np.zeros((10, 2)), p, horizons=(1, 3))
-        html_empty = trig_empty.to_html(config=cqe.ReportConfig())
+        html_empty = trig_empty.to_html(config=cqe.EngineConfig())
         assert "暂无足够事件样本" in html_empty or "<svg" in html_empty or "诊断告警" in html_empty
 
     def test_round_trip_mae_mfe_cum_fees_and_common_edges(self, tmp_path):
@@ -959,7 +968,11 @@ class TestV21MetricsConfigAndBundles:
         bt = cqe.backtest.weights(
             w,
             p,
-            config=cqe.BacktestConfig(initial_cash=100_000.0, commission_rate=0.001, slippage=0.0),
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(
+                    initial_cash=100_000.0, commission_rate=0.001, slippage=0.0
+                )
+            ),
         )
         m = bt.metrics
         rt = m.round_trips
@@ -978,7 +991,11 @@ class TestV21MetricsConfigAndBundles:
 
         # 零费用时 HTML 不渲染累计手续费曲线
         bt_zero_fee = cqe.backtest.weights(
-            w, p, config=cqe.BacktestConfig(initial_cash=100_000.0, commission_rate=0.0)
+            w,
+            p,
+            config=cqe.EngineConfig(
+                backtest=cqe.BacktestConfig(initial_cash=100_000.0, commission_rate=0.0)
+            ),
         )
         assert "累计手续费曲线" not in bt_zero_fee.to_html()
 
@@ -989,9 +1006,9 @@ class TestV21MetricsConfigAndBundles:
         bt4 = cqe.backtest.weights(
             cqe.backtest.top_k_weights(s4, k=2, rebalance_every=2),
             p4,
-            config=cqe.BacktestConfig(initial_cash=200_000.0),
+            config=cqe.EngineConfig(backtest=cqe.BacktestConfig(initial_cash=200_000.0)),
         )
-        cfg_t1 = cqe.ReportConfig(top_n_symbols=1)
+        cfg_t1 = cqe.EngineConfig(report=cqe.ReportConfig(top_n_symbols=1))
         assert "Top/Bottom 1" in bt4.to_markdown(config=cfg_t1)
         assert "Top/Bottom 1" in bt4.to_html(config=cfg_t1)
         # 紧凑单行 JSON (indent=0)

@@ -8,6 +8,7 @@ import numpy as np
 import polars as pl
 import pytest
 
+from cq.engine.config import BacktestConfig, EngineConfig
 from cq.engine.panel import Panel
 from cq.engine.tables import FieldTable
 
@@ -402,5 +403,9 @@ class TestMatrixAndCrossMarket:
             assert not m["close"].flags.writeable
             assert m["close", -1, "AAPL"] == us_close[ctx.step, 0]
 
-        backtest.strategy(on_bar, panel, config=BacktestConfig(initial_cash=100_000.0))
+        backtest.strategy(
+            on_bar,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(initial_cash=100_000.0)),
+        )
         assert seen_shapes == [(t + 1, 2) for t in range(6)]

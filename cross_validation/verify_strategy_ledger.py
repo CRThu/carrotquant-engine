@@ -30,7 +30,9 @@ import polars as pl
 from cq.engine import (
     BacktestConfig,
     BarContext,
+    EngineConfig,
     Panel,
+    ReportConfig,
     backtest,
 )
 
@@ -358,7 +360,7 @@ def run_strategy_ledger_verification(ds: SampleDataset) -> VerificationSuite:
 
     for mode in ("open", "close"):
         case = f"mode={mode}, A-share full rules (rebal=5)"
-        cfg = BacktestConfig(
+        bt_cfg = BacktestConfig(
             initial_cash=1_000_000.0,
             matching_mode=mode,
             commission_rate=0.0003,
@@ -368,9 +370,10 @@ def run_strategy_ledger_verification(ds: SampleDataset) -> VerificationSuite:
             freq="1d",
             tz="Asia/Shanghai",
         )
+        cfg = EngineConfig(backtest=bt_cfg, report=ReportConfig(risk_free_rate=0.02))
         bt_run = backtest.weights(weights_w5, panel, config=cfg)
         bt_res = bt_run.result
-        bt_m = bt_run.analyze(risk_free_rate=0.02)
+        bt_m = bt_run.analyze(config=cfg)
         ref = _simulate_pure_python_ledger(weights_w5, ds, matching_mode=mode)
 
         ref_eq = ref["equity"]
@@ -407,7 +410,7 @@ def run_strategy_ledger_verification(ds: SampleDataset) -> VerificationSuite:
         suite.check_close(case, "fifo.avg_holding_steps", bt_m.avg_holding_steps, float(np.mean(rt_holds)), atol=1e-12)
 
         # 独立组合绩效指标（含 mode='close' 首步 initial_cash 前接回撤）
-        total_ret = float(ref_eq[-1] / cfg.initial_cash - 1.0)
+        total_ret = float(ref_eq[-1] / bt_cfg.initial_cash - 1.0)
         ann_ret = float((1.0 + total_ret) ** (252.0 / (ref_eq.size - 1)) - 1.0)
         daily_ret = np.diff(ref_eq) / ref_eq[:-1]
         ann_vol = float(np.std(daily_ret, ddof=1) * math.sqrt(252.0))
@@ -417,8 +420,8 @@ def run_strategy_ledger_verification(ds: SampleDataset) -> VerificationSuite:
         down_dev = float(np.sqrt(np.mean(downside * downside)))
         ind_sortino = float((np.mean(excess_r) / down_dev) * math.sqrt(252.0))
         eq_for_mdd = (
-            np.concatenate(([cfg.initial_cash], ref_eq))
-            if (mode == "close" and ref_eq[0] < cfg.initial_cash)
+            np.concatenate(([bt_cfg.initial_cash], ref_eq))
+            if (mode == "close" and ref_eq[0] < bt_cfg.initial_cash)
             else ref_eq
         )
         ind_mdd = float(np.min(eq_for_mdd / np.maximum.accumulate(eq_for_mdd) - 1.0))
@@ -462,7 +465,9 @@ def run_strategy_ledger_verification(ds: SampleDataset) -> VerificationSuite:
 
         # 导出报表一致性验证（JSON + CSV + Parquet + positions 持仓明细 + 新增绩效字段核验）
         with tempfile.TemporaryDirectory() as tmpdir:
-            files = bt_run.export(Path(tmpdir) / "csv", data_format="csv")
+            files = bt_run.export(
+                Path(tmpdir) / "csv", config=EngineConfig(report=ReportConfig(data_format="csv"))
+            )
             rep_json = json.loads(files["json"].read_text(encoding="utf-8"))
             eq_df = pl.read_csv(files["equity"])
             tr_df = pl.read_csv(files["trades"])
@@ -586,25 +591,30 @@ def run_strategy_ledger_verification(ds: SampleDataset) -> VerificationSuite:
                     bt_m.max_drawdown,
                     atol=1e-12,
                 )
-            pq_files = bt_run.export(Path(tmpdir) / "pq", data_format="parquet")
+            pq_files = bt_run.export(
+                Path(tmpdir) / "pq", config=EngineConfig(report=ReportConfig(data_format="parquet"))
+            )
             suite.check_equal(case, "bundle.pq_positions_rows", pl.read_parquet(pq_files["positions"]).height, pos_df.height)
 
     # 专项压力场景 1：日频调仓 (rebalance_every=1) + 高资金 + 严苛量比上限 -> 显式触发量比截断
     case_vol = "mode=open, volume-cap stress (rebal=1, max_vol=0.001)"
     weights_d1 = independent_top_k_weights(pos_factor, k=10, rebalance_every=1)
-    cfg_vol = BacktestConfig(
-        initial_cash=50_000_000.0,
-        matching_mode="open",
-        commission_rate=0.0003,
-        slippage=0.0005,
-        max_volume_ratio=0.001,
-        enable_t1=True,
-        freq="1d",
-        tz="Asia/Shanghai",
+    cfg_vol = EngineConfig(
+        backtest=BacktestConfig(
+            initial_cash=50_000_000.0,
+            matching_mode="open",
+            commission_rate=0.0003,
+            slippage=0.0005,
+            max_volume_ratio=0.001,
+            enable_t1=True,
+            freq="1d",
+            tz="Asia/Shanghai",
+        ),
+        report=ReportConfig(risk_free_rate=0.02),
     )
     st_run = backtest.weights(weights_d1, panel, config=cfg_vol)
     st_res = st_run.result
-    st_m = st_run.analyze(risk_free_rate=0.02)
+    st_m = st_run.analyze(config=cfg_vol)
     ref_st = _simulate_pure_python_ledger(
         weights_d1,
         ds,
@@ -682,19 +692,22 @@ def run_strategy_ledger_verification(ds: SampleDataset) -> VerificationSuite:
         can_buy=ds_t1.ind_can_buy,
         can_sell=ds_t1.ind_can_sell,
     )
-    cfg_t1 = BacktestConfig(
-        initial_cash=1_000_000.0,
-        matching_mode="close",
-        commission_rate=0.0003,
-        slippage=0.0005,
-        max_volume_ratio=0.1,
-        enable_t1=True,
-        freq="1d",
-        tz="Asia/Shanghai",
+    cfg_t1 = EngineConfig(
+        backtest=BacktestConfig(
+            initial_cash=1_000_000.0,
+            matching_mode="close",
+            commission_rate=0.0003,
+            slippage=0.0005,
+            max_volume_ratio=0.1,
+            enable_t1=True,
+            freq="1d",
+            tz="Asia/Shanghai",
+        ),
+        report=ReportConfig(risk_free_rate=0.02),
     )
     t1_run = backtest.weights(w_t1, panel_t1, config=cfg_t1)
     t1_res = t1_run.result
-    t1_m = t1_run.analyze(risk_free_rate=0.02)
+    t1_m = t1_run.analyze(config=cfg_t1)
     ref_t1 = _simulate_pure_python_ledger(w_t1, ds_t1, matching_mode="close", enable_t1=True)
     ref_t1_eq = ref_t1["equity"]
     t1_rel = float(np.max(np.abs(t1_res.equity_curve - ref_t1_eq) / np.maximum(np.abs(ref_t1_eq), 1.0)))

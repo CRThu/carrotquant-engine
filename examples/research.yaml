@@ -26,7 +26,7 @@ backtest:
   # tz: null                            # null 时自动读取主表 metadata timezone
 
 report:
-  dir: ./reports
+  dir: ./report
   # data_format: parquet                # parquet | csv | json
   # theme: light                        # light | dark
   # risk_free_rate: 0.0

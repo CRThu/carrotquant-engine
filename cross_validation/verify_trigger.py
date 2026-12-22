@@ -27,7 +27,7 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
-from cq.engine import trigger
+from cq.engine import BacktestConfig, EngineConfig, ReportConfig, trigger
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -64,10 +64,9 @@ def _verify_single_trigger_case(
     trig_run = trigger.run(
         signal_mat,
         panel,
+        config=EngineConfig(backtest=BacktestConfig(matching_mode=entry, tz="Asia/Shanghai")),
         horizons=horizons,
-        entry=entry,
         respect_tradable=respect_tradable,
-        tz="Asia/Shanghai",
     )
     trig_res = trig_run.result
 
@@ -204,7 +203,9 @@ def _verify_single_trigger_case(
 
     if check_bundle:
         with tempfile.TemporaryDirectory() as tmpdir:
-            files = trig_run.export(Path(tmpdir) / "csv", data_format="csv")
+            files = trig_run.export(
+                Path(tmpdir) / "csv", config=EngineConfig(report=ReportConfig(data_format="csv"))
+            )
             rep_json = json.loads(files["json"].read_text(encoding="utf-8"))
             trig_df = pl.read_csv(files["triggers"])
             suite.check_equal(case, "bundle.report_type", rep_json["metadata"]["type"], "trigger")
@@ -257,7 +258,9 @@ def _verify_single_trigger_case(
                     float(np.mean(np.asarray(ref_gaps) == 1)),
                     atol=1e-12,
                 )
-            pq_files = trig_run.export(Path(tmpdir) / "pq", data_format="parquet")
+            pq_files = trig_run.export(
+                Path(tmpdir) / "pq", config=EngineConfig(report=ReportConfig(data_format="parquet"))
+            )
             suite.check_equal(case, "bundle.pq_triggers_rows", pl.read_parquet(pq_files["triggers"]).height, ref_total)
             # 独立核对逐 Bar long_count / short_count 拆分与 trigger_count 守恒
             sf_df = pl.read_parquet(pq_files["series"])
@@ -296,7 +299,7 @@ def run_trigger_verification(ds: SampleDataset) -> VerificationSuite:
                 suite,
                 ds,
                 ds.golden_cross,
-                case=f"long(+1), entry={entry}, tradable={respect_tradable}",
+                case=f"long(+1), matching_mode={entry}, tradable={respect_tradable}",
                 entry=entry,
                 respect_tradable=respect_tradable,
                 horizons=horizons,
@@ -308,7 +311,7 @@ def run_trigger_verification(ds: SampleDataset) -> VerificationSuite:
         suite,
         ds,
         ds.death_cross,
-        case="short(-1), entry=open, tradable=True",
+        case="short(-1), matching_mode=open, tradable=True",
         entry="open",
         respect_tradable=True,
         horizons=horizons,
@@ -320,7 +323,7 @@ def run_trigger_verification(ds: SampleDataset) -> VerificationSuite:
         suite,
         ds,
         ds.mixed_cross,
-        case="mixed(-1/+1), entry=close, tradable=True",
+        case="mixed(-1/+1), matching_mode=close, tradable=True",
         entry="close",
         respect_tradable=True,
         horizons=horizons,

@@ -3,6 +3,7 @@
 """
 
 import importlib
+import json
 import sys
 import types
 from pathlib import Path
@@ -195,8 +196,6 @@ def test_load_panel_from_yaml_and_table_override(monkeypatch):
         cfg,
         table="ashare_kline_1d_raw_baostock",
         source="baostock",
-        benchmark="aindex.kline.1d",
-        benchmark_symbol="sh.000300",
     )
     assert panel2.has_adj is False
     assert panel2.benchmark[0] == pytest.approx(3000.0)
@@ -237,7 +236,7 @@ def test_load_panel_from_yaml_and_table_override(monkeypatch):
     assert panel_no_b.benchmark is None
 
     # Panel.tz 自动透传至 backtest / metrics / factor / trigger
-    bt = cqe.backtest.weights(np.full(panel.shape, 0.5), panel, config=cfg.backtest)
+    bt = cqe.backtest.weights(np.full(panel.shape, 0.5), panel, config=cfg)
     assert bt.result.config["tz"] == "Asia/Shanghai"
     assert bt.metrics.tz == "Asia/Shanghai"
     fac = cqe.factor.run(np.ones(panel.shape), panel, horizons=(1,), quantiles=2)
@@ -269,30 +268,12 @@ def test_load_panel_error_handling(monkeypatch):
         cqe.load_panel(cqe.EngineConfig(), table="ashare.kline.1d")
     monkeypatch.setattr(importlib, "import_module", real_import_module)
 
-    # 非空 cqdata_config / source / benchmark_source / tz 校验与非法语义表引用
+    # 非空 source 校验与非法语义表引用
     _install_fake_cqdata(monkeypatch)
-    with pytest.raises(ValueError, match="cqdata_config"):
-        cqe.load_panel(cqe.EngineConfig(), table="ashare.kline.1d", cqdata_config="   ")
     with pytest.raises(ValueError, match="source"):
         cqe.load_panel(cqe.EngineConfig(), table="ashare.kline.1d", source="   ")
-    with pytest.raises(ValueError, match="tz"):
-        cqe.load_panel(cqe.EngineConfig(), table="ashare.kline.1d", tz="   ")
-    with pytest.raises(ValueError, match="benchmark_source"):
-        cqe.load_panel(
-            cqe.EngineConfig(),
-            table="ashare.kline.1d",
-            benchmark="aindex.kline.1d",
-            benchmark_symbol="sh.000300",
-            benchmark_source="",
-        )
     with pytest.raises(ValueError, match="语义表引用格式无效"):
         cqe.load_panel(cqe.EngineConfig(), table="a.b.c.d")
-
-    # benchmark 缺少 symbol / 只传 benchmark_symbol
-    with pytest.raises(ValueError, match="symbol"):
-        cqe.load_panel(cqe.EngineConfig(), table="ashare.kline.1d", benchmark="aindex.kline.1d")
-    with pytest.raises(ValueError, match="benchmark_symbol"):
-        cqe.load_panel(cqe.EngineConfig(), table="ashare.kline.1d", benchmark_symbol="sh.000300")
 
     # 基准未排序日期 / 多标的 Fail-Fast
     day_ms = 86_400_000
@@ -329,9 +310,9 @@ def test_run_name_and_config_driven_export(tmp_path: Path):
     )
 
     weights = np.full(panel.shape, 0.5)
-    bt = cqe.backtest.weights(weights, panel, config=eng_cfg.backtest, name="ma_top10/qmt")
+    bt = cqe.backtest.weights(weights, panel, config=eng_cfg, name="ma_top10/qmt")
     assert bt.name == "ma_top10/qmt"
-    bt.analyze(config=eng_cfg.report)
+    bt.analyze(config=eng_cfg)
     files = bt.export(config=eng_cfg)
     assert set(files.keys()) == {
         "markdown",
@@ -342,32 +323,224 @@ def test_run_name_and_config_driven_export(tmp_path: Path):
         "round_trips",
         "positions",
     }
-    assert files["markdown"] == out_root / "ma_top10/qmt" / "report.md"
+    assert files["markdown"] == out_root / "report.md"
     assert files["equity"].suffix == ".parquet"
+    assert json.loads(files["json"].read_text(encoding="utf-8"))["metadata"]["name"] == "ma_top10/qmt"
     assert "ma_top10/qmt - Backtest Report" in files["markdown"].read_text(encoding="utf-8")
     assert "theme-dark" in files["html"].read_text(encoding="utf-8")
 
-    # FactorRun / TriggerRun 未传 name -> 默认落到 factor / trigger 子目录
+    # FactorRun / TriggerRun 同样直接落盘到 report.dir（不自动追加子目录）
+    fac_dir = tmp_path / "fac_report"
+    fac_cfg = cqe.EngineConfig(report=cqe.ReportConfig(dir=str(fac_dir)))
     score = np.arange(panel.n_steps * panel.n_symbols, dtype=np.float64).reshape(panel.shape)
-    fac = cqe.factor.run(score, panel, horizons=(1, 2), quantiles=2)
-    assert fac.export(config=eng_cfg)["markdown"].parent == out_root / "factor"
+    fac = cqe.factor.run(score, panel, horizons=(1, 2), quantiles=2, name="mom_factor")
+    fac_files = fac.export(config=fac_cfg)
+    assert fac_files["markdown"].parent == fac_dir
+    assert json.loads(fac_files["json"].read_text(encoding="utf-8"))["metadata"]["name"] == "mom_factor"
 
+    trig_dir = tmp_path / "trig_report"
+    trig_cfg = cqe.EngineConfig(report=cqe.ReportConfig(dir=str(trig_dir)))
     trig_arr = np.zeros(panel.shape, dtype=np.float64)
     trig_arr[1, 0] = 1.0
     trig = cqe.trigger.run(trig_arr, panel, horizons=(1, 2))
-    assert trig.export(config=eng_cfg)["markdown"].parent == out_root / "trigger"
+    assert trig.export(config=trig_cfg)["markdown"].parent == trig_dir
 
-    # 显式 directory / data_format / name 覆盖
+    # 显式 directory / name 覆盖（data_format 唯一取自 config）
     override_dir = tmp_path / "override"
-    override_files = bt.export(override_dir, data_format="csv", name="override_name")
+    override_files = bt.export(
+        override_dir,
+        config=cqe.EngineConfig(report=cqe.ReportConfig(data_format="csv")),
+        name="override_name",
+    )
     assert override_files["equity"].parent == override_dir
     assert override_files["equity"].suffix == ".csv"
+    assert json.loads(override_files["json"].read_text(encoding="utf-8"))["metadata"]["name"] == "override_name"
 
-    # 缺失目录、非法 config 类型与导出 name 路径越界 Fail-Fast
+    # 缺失目录与非法 config 类型（含旧子配置直传）Fail-Fast
     with pytest.raises(ValueError, match="未指定导出目录"):
         bt.export()
     with pytest.raises(TypeError, match="EngineConfig"):
-        bt.export(override_dir, config=cqe.ReportConfig())  # type: ignore[arg-type]
-    for bad_name in ("../escape", "a/../b", str(tmp_path / "abs_out")):
-        with pytest.raises(ValueError, match="相对子路径"):
-            bt.export(config=eng_cfg, name=bad_name)
+        bt.export(override_dir, config=cqe.ReportConfig(data_format="json"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="EngineConfig"):
+        cqe.backtest.weights(weights, panel, config=cqe.BacktestConfig())  # type: ignore[arg-type]
+
+
+def test_unified_engine_config_and_lazy_report_metrics(tmp_path: Path):
+    panel = _make_panel(15, 2, tz="Asia/Shanghai")
+    out_dir = tmp_path / "unified_report"
+    eng_cfg = cqe.EngineConfig(
+        backtest=cqe.BacktestConfig(initial_cash=100_000.0, commission_rate=0.001),
+        report=cqe.ReportConfig(
+            dir=str(out_dir),
+            data_format="parquet",
+            theme="dark",
+            risk_free_rate=0.03,
+            rolling_window=5,
+        ),
+    )
+
+    # 1. weights() 直接传 EngineConfig，不手动调 analyze()，export(config=eng_cfg) 自动按 eng_cfg.report 算指标
+    weights = np.full(panel.shape, 0.5)
+    bt = cqe.backtest.weights(weights, panel, config=eng_cfg, name="unified_v1")
+    assert bt.result.config["commission_rate"] == pytest.approx(0.001)
+    assert "theme-dark" in bt.to_html(config=eng_cfg)
+    assert bt.metrics.config["risk_free_rate"] == pytest.approx(0.03)
+
+    # 2. strategy() 与 to_markdown/to_html 均支持直接传 EngineConfig（且首次渲染自动按 cfg.report 算指标）
+    bt_s = cqe.backtest.strategy(lambda ctx: None, panel, config=eng_cfg, name="unified_strat")
+    assert bt_s.result.config["initial_cash"] == pytest.approx(100_000.0)
+    md = bt_s.to_markdown(config=eng_cfg)
+    assert "unified_strat - Backtest Report" in md
+    assert bt_s.metrics.config["risk_free_rate"] == pytest.approx(0.03)
+    assert "theme-dark" in bt_s.to_html(config=eng_cfg)
+
+    # 3. 显式 analyze(config=...) 锁定指标，后续 export 不覆盖已显式计算的指标
+    bt_exp = cqe.backtest.weights(weights, panel, config=eng_cfg)
+    bt_exp.analyze(config=cqe.EngineConfig(report=cqe.ReportConfig(risk_free_rate=0.05)))
+    other_cfg = cqe.EngineConfig(
+        report=cqe.ReportConfig(dir=str(tmp_path / "other"), risk_free_rate=0.01)
+    )
+    other_files = bt_exp.export(config=other_cfg)
+    assert (
+        json.loads(other_files["json"].read_text(encoding="utf-8"))["metadata"]["config"]["risk_free_rate"]
+        == pytest.approx(0.05)
+    )
+
+    # 4. 顺序免疫：先访问默认 bt.metrics / bt.to_json() 后再传 config=eng_cfg，仍按新 report_cfg 重算并缓存；
+    #    to_json(config=eng_cfg) 亦可直接生效，且后续无参 bt.to_json() / bt.metrics 保留该结果
+    bt_order = cqe.backtest.weights(weights, panel, config=eng_cfg, name="order_safe")
+    assert bt_order.metrics.config["risk_free_rate"] == pytest.approx(0.0)
+    js_default = json.loads(bt_order.to_json())
+    assert js_default["metadata"]["config"]["risk_free_rate"] == pytest.approx(0.0)
+    js_cfg = json.loads(bt_order.to_json(config=eng_cfg))
+    assert js_cfg["metadata"]["config"]["risk_free_rate"] == pytest.approx(0.03)
+    assert bt_order.metrics.config["risk_free_rate"] == pytest.approx(0.03)
+    assert json.loads(bt_order.to_json())["metadata"]["config"]["risk_free_rate"] == pytest.approx(0.03)
+
+    # 不同非显式 config 连续渲染/导出时跟随最新传入配置
+    other_rf_cfg = cqe.EngineConfig(
+        report=cqe.ReportConfig(dir=str(tmp_path / "order_out"), risk_free_rate=0.04)
+    )
+    order_files = bt_order.export(config=other_rf_cfg)
+    assert (
+        json.loads(order_files["json"].read_text(encoding="utf-8"))["metadata"]["config"]["risk_free_rate"]
+        == pytest.approx(0.04)
+    )
+    assert bt_order.metrics.config["risk_free_rate"] == pytest.approx(0.04)
+
+    # 5. FactorRun / TriggerRun 的 run / to_markdown / to_html 兼容 EngineConfig，并自动继承 freq/tz/matching_mode
+    score = np.arange(panel.n_steps * panel.n_symbols, dtype=np.float64).reshape(panel.shape)
+    sig_1d_cfg = cqe.EngineConfig(
+        backtest=cqe.BacktestConfig(freq="1d", matching_mode="close", tz="UTC"),
+        report=cqe.ReportConfig(theme="dark"),
+    )
+    sig_15m_cfg = cqe.EngineConfig(
+        backtest=cqe.BacktestConfig(freq="15m", matching_mode="close", tz="UTC"),
+        report=cqe.ReportConfig(theme="dark"),
+    )
+    fac_1d = cqe.factor.run(score, panel, config=sig_1d_cfg, horizons=(1, 2), quantiles=2, name="fac_u")
+    fac = cqe.factor.run(score, panel, config=sig_15m_cfg, horizons=(1, 2), quantiles=2, name="fac_u")
+    assert fac.result.tz == "UTC"
+    assert fac.result.entry == "close"
+    s_1d = fac_1d.result.long_short_summary[1]["sharpe"]
+    s_15m = fac.result.long_short_summary[1]["sharpe"]
+    assert np.isfinite(s_1d) and np.isfinite(s_15m)
+    assert s_15m / s_1d == pytest.approx(4.0, rel=1e-12)  # sqrt(252*16 / 252) == 4.0
+    assert "fac_u" in fac.to_markdown(config=sig_15m_cfg)
+    assert "theme-dark" in fac.to_html(config=sig_15m_cfg)
+    trig_arr = np.zeros(panel.shape, dtype=np.float64)
+    trig_arr[1, 0] = 1.0
+    trig = cqe.trigger.run(trig_arr, panel, config=sig_15m_cfg, horizons=(1, 2), name="trig_u")
+    assert trig.result.tz == "UTC"
+    assert trig.result.entry == "close"
+    assert "trig_u" in trig.to_markdown(config=sig_15m_cfg)
+    assert "theme-dark" in trig.to_html(config=sig_15m_cfg)
+
+
+def test_engine_config_review_regressions(tmp_path: Path, monkeypatch):
+    """独立评审回归：仅按 risk_free_rate 判重、analyze(None) 锁定、weights 先校验 config、tz 回退与全入口 TypeError"""
+    import cq.engine.api as api_mod
+
+    panel_sh = _make_panel(12, 2, tz="Asia/Shanghai")
+    panel_no_tz = _make_panel(12, 2, tz=None)
+    weights = np.full(panel_sh.shape, 0.5)
+    score = np.arange(panel_sh.n_steps * panel_sh.n_symbols, dtype=np.float64).reshape(
+        panel_sh.shape
+    )
+    trig_arr = np.zeros(panel_sh.shape, dtype=np.float64)
+    trig_arr[1, 0] = 1.0
+
+    # 1. _ensure_metrics 仅按 risk_free_rate 判重：None -> EngineConfig() 与切换无关渲染字段不触发重算
+    calls = 0
+    real_analyze = api_mod.analyze_backtest
+
+    def _counting_analyze(*args: Any, **kwargs: Any):
+        nonlocal calls
+        calls += 1
+        return real_analyze(*args, **kwargs)
+
+    monkeypatch.setattr(api_mod, "analyze_backtest", _counting_analyze)
+    bt = cqe.backtest.weights(weights, panel_sh)
+    _ = bt.metrics
+    assert calls == 1
+    bt.to_markdown(config=cqe.EngineConfig())
+    bt.to_html(config=cqe.EngineConfig(report=cqe.ReportConfig(theme="dark", rolling_window=5)))
+    bt.export(config=cqe.EngineConfig(report=cqe.ReportConfig(dir=str(tmp_path / "r1"), data_format="csv")))
+    assert calls == 1
+    # 真正变更 risk_free_rate 才重算 1 次
+    bt.to_json(config=cqe.EngineConfig(report=cqe.ReportConfig(risk_free_rate=0.02)))
+    assert calls == 2
+
+    # 2. 显式 analyze(config=None) 锁定默认口径，后续传不同 risk_free_rate 不覆盖
+    bt_lock = cqe.backtest.weights(weights, panel_sh)
+    bt_lock.analyze(config=None)
+    js = json.loads(
+        bt_lock.to_json(config=cqe.EngineConfig(report=cqe.ReportConfig(risk_free_rate=0.05)))
+    )
+    assert js["metadata"]["config"]["risk_free_rate"] == pytest.approx(0.0)
+
+    # 3. backtest.weights 在跑 check_lookahead 与信号函数前先校验 config（Fail-Fast）
+    fn_calls = 0
+
+    def _spy_weights(p: cqe.Panel) -> np.ndarray:
+        nonlocal fn_calls
+        fn_calls += 1
+        return np.full(p.shape, 0.5)
+
+    with pytest.raises(TypeError, match="EngineConfig"):
+        cqe.backtest.weights(_spy_weights, panel_sh, config=cqe.BacktestConfig())  # type: ignore[arg-type]
+    assert fn_calls == 0
+
+    # 4. tz=None 回退 panel.tz；panel.tz 为 None 时回退 "UTC"
+    tz_none_cfg = cqe.EngineConfig(backtest=cqe.BacktestConfig(tz=None))
+    fac_sh = cqe.factor.run(score, panel_sh, config=tz_none_cfg, horizons=(1,), quantiles=2)
+    trig_sh = cqe.trigger.run(trig_arr, panel_sh, config=tz_none_cfg, horizons=(1,))
+    assert fac_sh.result.tz == "Asia/Shanghai"
+    assert trig_sh.result.tz == "Asia/Shanghai"
+    fac_utc = cqe.factor.run(score, panel_no_tz, config=tz_none_cfg, horizons=(1,), quantiles=2)
+    trig_utc = cqe.trigger.run(trig_arr, panel_no_tz, config=tz_none_cfg, horizons=(1,))
+    assert fac_utc.result.tz == "UTC"
+    assert trig_utc.result.tz == "UTC"
+
+    # 5. 全顶层门面统一拒收子配置对象（无残留双类型兼容）
+    bad_bt = cqe.BacktestConfig()
+    bad_rp = cqe.ReportConfig()
+    for fn in (
+        lambda: cqe.factor.run(score, panel_sh, config=bad_bt),  # type: ignore[arg-type]
+        lambda: cqe.trigger.run(trig_arr, panel_sh, config=bad_bt),  # type: ignore[arg-type]
+        lambda: cqe.backtest.weights(weights, panel_sh, config=bad_bt),  # type: ignore[arg-type]
+        lambda: cqe.backtest.strategy(lambda ctx: None, panel_sh, config=bad_bt),  # type: ignore[arg-type]
+        lambda: bt.analyze(config=bad_rp),  # type: ignore[arg-type]
+        lambda: bt.to_markdown(config=bad_rp),  # type: ignore[arg-type]
+        lambda: bt.to_json(config=bad_rp),  # type: ignore[arg-type]
+        lambda: bt.to_html(config=bad_rp),  # type: ignore[arg-type]
+        lambda: bt.export(tmp_path / "bad", config=bad_rp),  # type: ignore[arg-type]
+        lambda: fac_sh.to_markdown(config=bad_rp),  # type: ignore[arg-type]
+        lambda: fac_sh.to_html(config=bad_rp),  # type: ignore[arg-type]
+        lambda: fac_sh.export(tmp_path / "bad", config=bad_rp),  # type: ignore[arg-type]
+        lambda: trig_sh.to_markdown(config=bad_rp),  # type: ignore[arg-type]
+        lambda: trig_sh.to_html(config=bad_rp),  # type: ignore[arg-type]
+        lambda: trig_sh.export(tmp_path / "bad", config=bad_rp),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(TypeError, match="EngineConfig"):
+            fn()

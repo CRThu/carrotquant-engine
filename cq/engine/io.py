@@ -2,19 +2,22 @@
 可选 cq.data 数据源加载适配层 (cq.engine.io)
 
 仅在调用 `load_panel()` 时按需延迟导入 `cq.data`，保持 `cq.engine` 核心对
-`carrotquant-data` 零硬依赖。参数名与 `research.yaml` 一一对应：
+`carrotquant-data` 零硬依赖。参数收口于 `EngineConfig`（SSOT）：
 - `load_panel(cfg, table=..., adj_factor=...)` 由策略显式声明所需主表与复权表；
-- `source` 精确按表全称查 `cfg.data.source`（支持单源字符串或 `{表全称: 数据源}` 映射，无前缀回退/default）；
-- `benchmark` / `start_date` / `end_date` / `tz` 自动读取 YAML（`load_benchmark=False` 可显式关闭）；
+- `source` 支持临时覆盖数据源（如多源交叉比对），默认精确按表全称查 `cfg.data.source`；
+- `cqdata_config` / `benchmark` / `start_date` / `end_date` / `tz` 统一从 `cfg` 读取（`load_benchmark=False` 可显式关闭基准）；
 - 通过 `MetadataReader.get_timezone()` 自动读取目标表时区并写入 `Panel.tz`。
 """
 
 import importlib
-from pathlib import Path
 from typing import Mapping, Optional, Sequence, Union
 import numpy as np
 
-from cq.engine.config import EngineConfig, _validate_non_empty_str
+from cq.engine.config import (
+    EngineConfig,
+    _validate_engine_config,
+    _validate_non_empty_str,
+)
 from cq.engine.panel import Panel
 
 DEFAULT_SOURCE_FIELDS: tuple[str, ...] = (
@@ -131,46 +134,29 @@ def load_panel(
     source: Optional[str] = None,
     adj_factor: Optional[str] = None,
     adj_factor_col: str = "back_adj_factor",
-    benchmark: Optional[str] = None,
-    benchmark_symbol: Optional[str] = None,
-    benchmark_source: Optional[str] = None,
     load_benchmark: bool = True,
     fields: Sequence[str] = DEFAULT_SOURCE_FIELDS,
-    tz: Optional[str] = None,
     format: str = "auto",
-    cqdata_config: Optional[Union[str, Path]] = None,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
     symbols: Optional[Sequence[str]] = None,
 ) -> Panel:
     """
-    依据显式 `table` / `adj_factor` 与可选 `EngineConfig` 从本地 `cq.data` 数据库加载 `Panel`。
+    依据显式 `table` / `adj_factor` 与 `EngineConfig` 从本地 `cq.data` 数据库加载 `Panel`。
 
     - `table` 必传（语义简写 `market.domain[.freq]` 或物理 `table_id`）；
     - `adj_factor` 可选（未传则不加载复权因子，返回原始价面板）；
-    - `source` 精确按表全称查 `config.data.source`（单源字符串共用，映射无前缀回退/default）；
-    - `benchmark` / `start_date` / `end_date` / `tz` 默认从 `config` 读取（`load_benchmark=False` 可关闭）。
+    - `source` 可选临时覆写（多源交叉对比），默认精确按表全称查 `config.data.source`；
+    - `cqdata_config` / `benchmark` / `start_date` / `end_date` / `tz` 统一从 `config` 读取（`load_benchmark=False` 可关闭基准）。
     """
-    if config is not None and not isinstance(config, EngineConfig):
-        raise TypeError(
-            f"config 必须为 EngineConfig 实例或 None，实际为 {type(config).__name__}。"
-        )
+    _validate_engine_config(config)
     if table is None:
         raise ValueError("load_panel 必须显式指定 table（语义引用或物理 table_id）。")
     eff_table_ref = _validate_non_empty_str(table, "table")
 
     cq_data, query_mod = _resolve_cqdata_modules()
 
-    eff_cqdata_cfg = (
-        cqdata_config
-        if cqdata_config is not None
-        else (config.data.cqdata_config if config is not None else None)
-    )
+    eff_cqdata_cfg = config.data.cqdata_config if config is not None else None
     if eff_cqdata_cfg is not None:
-        cfg_path = str(eff_cqdata_cfg).strip()
-        if not cfg_path:
-            raise ValueError("cqdata_config 必须为非空路径或 None。")
-        cq_data.configure(cfg_path)
+        cq_data.configure(eff_cqdata_cfg)
 
     cfg_source = config.data.source if config is not None else None
     explicit_source = (
@@ -181,26 +167,14 @@ def load_panel(
         if explicit_source is not None
         else _lookup_source(cfg_source, eff_table_ref)
     )
-    eff_start = (
-        start_date
-        if start_date is not None
-        else (config.backtest.start_date if config is not None else None)
-    )
-    eff_end = (
-        end_date
-        if end_date is not None
-        else (config.backtest.end_date if config is not None else None)
-    )
+    eff_start = config.backtest.start_date if config is not None else None
+    eff_end = config.backtest.end_date if config is not None else None
 
     mr, resolved_kline_tid, resolved_kline_fmt = _resolve_table_ref(
         query_mod, "timeseries", eff_table_ref, source=eff_source, format=format
     )
 
-    eff_tz = (
-        _validate_non_empty_str(tz, "tz")
-        if tz is not None
-        else (config.backtest.tz if config is not None else None)
-    )
+    eff_tz = config.backtest.tz if config is not None else None
     if eff_tz is None:
         eff_tz = mr.get_timezone(resolved_kline_tid, format=resolved_kline_fmt)
 
@@ -242,37 +216,16 @@ def load_panel(
 
     bench_arr: Optional[np.ndarray] = None
     cfg_bench = config.data.benchmark if config is not None else None
-    eff_bench_ref = (
-        _validate_non_empty_str(benchmark, "benchmark")
-        if benchmark is not None
-        else (cfg_bench.table if (load_benchmark and cfg_bench is not None) else None)
-    )
-    if load_benchmark and eff_bench_ref is not None:
-        eff_bench_sym = (
-            _validate_non_empty_str(benchmark_symbol, "benchmark_symbol")
-            if benchmark_symbol is not None
-            else (cfg_bench.symbol if cfg_bench is not None else None)
-        )
-        if eff_bench_sym is None:
-            raise ValueError(
-                "加载 benchmark 必须指定 symbol（在 data.benchmark.symbol 或 benchmark_symbol 参数中设置）。"
-            )
-        explicit_bench_source = (
-            _validate_non_empty_str(benchmark_source, "benchmark_source")
-            if benchmark_source is not None
-            else None
-        )
+    if load_benchmark and cfg_bench is not None:
+        eff_bench_ref = cfg_bench.table
+        eff_bench_sym = cfg_bench.symbol
         b_source = (
-            explicit_bench_source
-            if explicit_bench_source is not None
+            cfg_bench.source
+            if cfg_bench.source is not None
             else (
-                cfg_bench.source
-                if (cfg_bench is not None and cfg_bench.source is not None)
-                else (
-                    explicit_source
-                    if explicit_source is not None
-                    else _lookup_source(cfg_source, eff_bench_ref)
-                )
+                explicit_source
+                if explicit_source is not None
+                else _lookup_source(cfg_source, eff_bench_ref)
             )
         )
         _, b_tid, b_fmt = _resolve_table_ref(
@@ -287,8 +240,6 @@ def load_panel(
             format=b_fmt,
         )
         bench_arr = _align_benchmark_to_dates(raw_dates, bench_mat)
-    elif load_benchmark and benchmark_symbol is not None:
-        raise ValueError("指定 benchmark_symbol 时必须同时指定 benchmark 表。")
 
     return Panel.from_matrix(
         raw_mat,

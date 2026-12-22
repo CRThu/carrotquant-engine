@@ -4,10 +4,10 @@
 
 1. **摘要层（Summary）**：通过各路线运行句柄（`FactorRun` / `TriggerRun` / `BacktestRun`）统一调用：
    - **Markdown**：`run.to_markdown(config=..., path=..., title=...)`，面向 AI Agent 对话与终端阅读；
-   - **JSON**：`run.to_json(path=..., indent=2)`，统一 4 段顶层信封（`schema: "1.0"`，严格 `allow_nan=False`，基础类型一维数组单行内联且保留全量浮点精度）：
+   - **JSON**：`run.to_json(config=..., path=..., indent=2)`（`BacktestRun` 支持传 `config=` 对齐指标口径），统一 4 段顶层信封（`schema: "1.0"`，严格 `allow_nan=False`，基础类型一维数组单行内联且保留全量浮点精度）：
      ```jsonc
      {
-       "metadata": {"version": {"schema": "1.0", "engine": "2.2.0"}, "type": "backtest", "name": "...", "created_at": "...", "start": "...", "end": "...", "n_steps": 1212, "n_symbols": 5, "tz": "Asia/Shanghai", "config": {...}},
+       "metadata": {"version": {"schema": "1.0", "engine": "2.4.0"}, "type": "backtest", "name": "...", "created_at": "...", "start": "...", "end": "...", "n_steps": 1212, "n_symbols": 5, "tz": "Asia/Shanghai", "config": {...}},
        "metrics": {...},   // 纯标量指标（按域分组，零数组混杂，计数值严格为 int）
        "tables": {...},    // 二维表 ({columns, rows})、monthly (年->12月矩阵) 与 horizons (按持有期聚合)
        "warnings": []
@@ -19,21 +19,21 @@
    - 均以底层紧凑 NumPy 数组 + 惰性 `pl.DataFrame` 提供（含 `timestamp` UTC 毫秒与 `datetime` 时区格式化双列）：`bt.result.trades`（含 `adj_factor`）、`bt.result.equity_frame`（含 `holding_count`、`top5_weight`、`cum_fees`、`gross_nav`）、`bt.result.positions`（非零持仓明细）、`bt.metrics.round_trips`（含 `mae`、`mfe`、`mfe_efficiency`）、`fac.result.series_frame`（含 `q1..qN_cum_return`）、`trig.result.triggers`、`trig.result.series_frame`（含 `long_count`、`short_count`）。
    - `Panel.matrix_to_frame(matrices, drop_nan=True, drop_zero=False, float_dtype="float64", tz="UTC")` 可将任意 `(T, N)` 矩阵一键转为与 `cq.data.write` 兼容的标准长表。
 3. **归档层（Bundle）**：
-   - `run.export(directory=None, config=..., data_format=None, name=None, ...)`：支持直接传 `directory`，或传 `EngineConfig` 自动按 `report.dir / (name 或 run.name 或默认类型子目录)` 归档完整摘要（`report.md`/`json`/`html`）与全部明细表（默认 `parquet`；`FactorRun.export` 默认自动附带原始因子 `factor.parquet`，大面板可传 `save_raw=False` 关闭）。
-   - `cqe.factor.run` / `cqe.trigger.run` / `cqe.backtest.weights` / `cqe.backtest.strategy` 均支持可选 `name: str` 挂到 `Run` 句柄上，供 `.export(config=eng_cfg)` 自动拼接子目录与默认报告标题。
+   - `run.export(directory=None, config=..., name=None, ...)`：支持直接传 `directory`，或传 `EngineConfig` 直接落盘至 `report.dir`（不自动拼接子目录），归档完整摘要（`report.md`/`json`/`html`）与全部明细表（`data_format` 唯一取自 `report.data_format`，默认 `parquet`；`FactorRun.export` 默认自动附带原始因子 `factor.parquet`，大面板可传 `save_raw=False` 关闭）。
+   - 顶层门面（`load_panel`、`cqe.factor.run`、`cqe.trigger.run`、`cqe.backtest.weights` / `strategy`、`BacktestRun.analyze`、`to_markdown`、`BacktestRun.to_json`、`to_html`、`export`）统一只接受 `Optional[EngineConfig]` 作为口径参数唯一入口（`FactorRun.to_json` / `TriggerRun.to_json` 仅接受 `path`/`indent`；`freq`/`tz`/`matching_mode`/`risk_free_rate`/`data_format` 不再提供散装覆盖参数，亦不接受子配置对象直传）；`load_panel` 保留 `source=` 供多源交叉对比；`BacktestRun` 未显式调用 `analyze()` 时自动按传入的 `config.report.risk_free_rate` 计算并缓存绩效指标（显式 `analyze()` 后锁定结果不被后续渲染/导出覆盖）。
 
 ---
 
 ## 1. 统一配置中心与可选数据加载 (`cq.engine.config` / `cq.engine.io`)
 
-`DataConfig`（含可选 `BenchmarkConfig`）、`BacktestConfig`、`ReportConfig` 与顶层 3 段聚合根 `EngineConfig` 均支持 `to_dict / from_dict`、`to_json / from_json`（文本）、`to_yaml / from_yaml`（文本）与 `from_file`（按 `.json/.yaml/.yml` 加载文件，零路径猜测，未知键立即 Fail-Fast）。顶层提供 `cqe.load_config(path=None)`（显式路径优先，未传则读取环境变量 `CQENGINE_CONFIG`）与可选 `cqe.load_panel(cfg, ...)`（函数内延迟导入 `cq.data`，直接读取 YAML 中的主表、复权、基准与起止日期，并读取 `metadata.json["timezone"]` 写入 `Panel.tz`，自动透传给回测与指标）：
+`DataConfig`（含可选 `BenchmarkConfig`）、`BacktestConfig`、`ReportConfig` 与顶层 3 段聚合根 `EngineConfig` 均支持 `to_dict / from_dict`、`to_json / from_json`（文本）、`to_yaml / from_yaml`（文本）与 `from_file`（按 `.json/.yaml/.yml` 加载文件，零路径猜测，未知键立即 Fail-Fast；配置与调用中的相对路径均按**当前工作目录 CWD** 解析）。顶层提供 `cqe.load_config(path=None)`（显式路径优先，未传则读取环境变量 `CQENGINE_CONFIG`）与可选 `cqe.load_panel(cfg, ...)`（函数内延迟导入 `cq.data`，直接读取 YAML 中的主表、复权、基准与起止日期，并读取 `metadata.json["timezone"]` 写入 `Panel.tz`，自动透传给回测与指标）：
 
 ```python
 import cq.engine as cqe
 
 eng_cfg = cqe.EngineConfig(
     data=cqe.DataConfig(
-        cqdata_config="D:/QuantProd/config/cqdata.yaml",  # 可选，不填则复用 CQDATA_CONFIG
+        cqdata_config="D:/QuantProd/config/cqdata.yaml",  # 可选，留空则不调用 cq.data.configure()，沿用 cq.data 既有配置（已设 CQDATA_CONFIG 时自动加载，否则使用默认配置）
         source={
             "ashare.kline.1d": "qmt",
             "ashare.adj_factor": "qmt",
@@ -52,25 +52,32 @@ eng_cfg = cqe.EngineConfig(
         end_date="2026-12-15",
     ),
     report=cqe.ReportConfig(
-        dir="./outputs",
+        dir="./report",
         data_format="parquet",
         theme="light",
         risk_free_rate=0.02,
         rolling_window=60,
     ),
 )
-eng_cfg.to_yaml("configs/research.yaml")
-loaded = cqe.load_config("configs/research.yaml")  # 或设置 CQENGINE_CONFIG 后 cqe.load_config()
+eng_cfg.to_yaml("research.yaml")
+loaded = cqe.load_config("research.yaml")
 
-# 外部循环多源交叉比对 + 策略挂载 name 自动导出
-STRATEGY_NAME = "ma_top10"
+# 单版本策略自包含导出（全程统一传 config=loaded，首次导出自动按 loaded.report 算指标并直写 ./report/）
+# bt = cqe.backtest.weights(weights, panel, config=loaded, name="v1_mom10_top2")
+# bt.export(config=loaded)  # 直接写入 ./report/report.{json,md,html} 及明细
+
+# 若需同目录多源交叉比对，显式传入分源目录避免覆盖
 for src_name in ("qmt", "baostock"):
-    panel = cqe.load_panel(loaded, source=src_name)
+    panel = cqe.load_panel(
+        loaded,
+        table="ashare.kline.1d",
+        adj_factor="ashare.adj_factor",
+        source=src_name,
+    )
     can_buy, can_sell = cqe.infer_limit_masks(panel)
     panel = panel.with_tradable(can_buy=can_buy, can_sell=can_sell)
-    # bt = run_strategy(panel, loaded.backtest, name=f"{STRATEGY_NAME}/{src_name}")
-    # bt.analyze(config=loaded.report)
-    # bt.export(config=loaded)  # 自动写入 ./outputs/ma_top10/<src_name>/
+    # bt = cqe.backtest.weights(weights, panel, config=loaded, name=f"ma_top10/{src_name}")
+    # bt.export(f"./report/{src_name}", config=loaded)
 ```
 
 ---
@@ -81,8 +88,7 @@ for src_name in ("qmt", "baostock"):
 
 ```python
 metrics = bt.analyze(
-    config=cqe.ReportConfig(risk_free_rate=0.0),
-    # 或直接传 risk_free_rate=0.02
+    config=cqe.EngineConfig(report=cqe.ReportConfig(risk_free_rate=0.0)),
     benchmark=None,               # 默认透传 bt.result.benchmark
 )
 
@@ -109,22 +115,22 @@ rt_df = metrics.round_trips       # 惰性 FIFO 配对回合表（height == n_cl
 
 ```python
 # 1. 回测报表（自动带入 bt.result + bt.metrics）
-md = bt.to_markdown(config=cqe.ReportConfig(), title="Momentum Top-10")
-js = bt.to_json(path="reports/bt.json")
-html = bt.to_html(config=cqe.ReportConfig(theme="dark"), path="reports/bt.html")
+md = bt.to_markdown(config=cqe.EngineConfig(), title="Momentum Top-10")
+js = bt.to_json(path="report/bt.json")
+html = bt.to_html(config=cqe.EngineConfig(report=cqe.ReportConfig(theme="dark")), path="report/bt.html")
 
 # 2. 连续因子报表与离散触发报表
 fac_md = fac.to_markdown(title="Momentum Factor")
-fac_js = fac.to_json(path="reports/factor.json")
-fac_html = fac.to_html(path="reports/factor.html")
+fac_js = fac.to_json(path="report/factor.json")
+fac_html = fac.to_html(path="report/factor.html")
 
 trig_md = trig.to_markdown(title="Breakout Trigger")
-trig_js = trig.to_json(path="reports/trigger.json")
-trig_html = trig.to_html(path="reports/trigger.html")
+trig_js = trig.to_json(path="report/trigger.json")
+trig_html = trig.to_html(path="report/trigger.html")
 
-# 3. 一键实验归档（支持显式目录，或直接传 EngineConfig 自动按 name 落盘）
-bt_files = bt.export("artifacts/exp01/bt", data_format="parquet")
-bt_files_cfg = bt.export(config=eng_cfg)  # 写入 eng_cfg.export.dir / (bt.name 或 "backtest")
-fac_files = fac.export("artifacts/exp01/factor", data_format="parquet", raw_factor=score)
-trig_files = trig.export("artifacts/exp01/trigger", data_format="parquet")
+# 3. 一键实验归档（支持显式目录，或直接传 EngineConfig 落盘至 report.dir）
+bt_files = bt.export("artifacts/exp01/bt", config=eng_cfg)
+bt_files_cfg = bt.export(config=eng_cfg)  # 直接写入 eng_cfg.report.dir（不自动追加子目录）
+fac_files = fac.export("artifacts/exp01/factor", config=eng_cfg, raw_factor=score)
+trig_files = trig.export("artifacts/exp01/trigger", config=eng_cfg)
 ```
