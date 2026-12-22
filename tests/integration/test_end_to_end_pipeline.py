@@ -14,7 +14,9 @@ Panel.from_matrix (raw/adj/benchmark/extra/events/fields)
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Dict, List
+import sys
+import types
+from typing import Any, Dict, List
 import numpy as np
 import polars as pl
 import pytest
@@ -268,15 +270,20 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
     bt_html = bt_bundle["html"].read_text(encoding="utf-8")
     assert "<svg" in bt_html and "<link" not in bt_html and "http://" not in bt_html and "https://" not in bt_html
     bt_json_env = json.loads(bt_bundle["json"].read_text(encoding="utf-8"))
-    assert bt_json_env["schema_version"] == "2.0" and bt_json_env["report_type"] == "backtest"
+    assert bt_json_env["metadata"]["version"]["schema"] == "1.0"
+    assert bt_json_env["metadata"]["type"] == "backtest"
     assert pl.read_csv(bt_bundle["equity"]).height == panel.n_steps
     assert pl.read_csv(bt_bundle["round_trips"]).height == metrics_w.n_closed_trades
 
     fac_bundle = fac_vec_run.export(
         tmp_path / f"fac_bundle_{matching_mode}", data_format="csv", title="E2E Factor"
     )
-    assert set(fac_bundle.keys()) == {"markdown", "json", "html", "series"}
-    assert json.loads(fac_bundle["json"].read_text(encoding="utf-8"))["report_type"] == "factor"
+    assert set(fac_bundle.keys()) == {"markdown", "json", "html", "series", "raw_factor"}
+    fac_no_raw = fac_vec_run.export(
+        tmp_path / f"fac_noraw_{matching_mode}", data_format="csv", save_raw=False
+    )
+    assert set(fac_no_raw.keys()) == {"markdown", "json", "html", "series"}
+    assert json.loads(fac_bundle["json"].read_text(encoding="utf-8"))["metadata"]["type"] == "factor"
 
     trig_bundle = trig_vec_run.export(
         tmp_path / f"trig_bundle_{matching_mode}", data_format="json", title="E2E Trigger"
@@ -286,7 +293,7 @@ def test_full_research_pipeline_end_to_end(tmp_path: Path, matching_mode: str):
         assert p.exists()
     trig_html = trig_bundle["html"].read_text(encoding="utf-8")
     assert "<svg" in trig_html and "<link" not in trig_html and "http://" not in trig_html and "https://" not in trig_html
-    assert json.loads(trig_bundle["json"].read_text(encoding="utf-8"))["report_type"] == "trigger"
+    assert json.loads(trig_bundle["json"].read_text(encoding="utf-8"))["metadata"]["type"] == "trigger"
     assert pl.read_json(trig_bundle["triggers"]).height == trig_vec.total_triggers
 
     # 从 EngineConfig YAML 序列化并重建配置复现完全一致净值
@@ -357,10 +364,7 @@ def test_adjustment_modes_equivalence_and_split_scale_invariance():
         initial_cash=100_000.0,
         matching_mode="open",
         commission_rate=0.0,
-        min_commission=0.0,
-        stamp_duty_rate=0.0,
         slippage=0.0,
-        lot_size=1,
         enable_t1=False,
     )
 
@@ -469,22 +473,13 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
     np.testing.assert_allclose(bt_s.equity_curve, bt_w.equity_curve, rtol=0.0, atol=1e-9)
     assert bt_s.trades.equals(bt_w.trades)
 
-    # 3. MetricsConfig 高级归因项全开（IS/OOS + MFE + ExitTiming + Symbol Attribution）
-    m_cfg = cqe.MetricsConfig(
-        risk_free_rate=0.02,
-        split_date="2024-02-15",
-        enable_mfe=True,
-        enable_exit_timing=True,
-        exit_timing_steps=5,
-        tz="Asia/Shanghai",
-    )
-    metrics = bt_w_run.analyze(config=m_cfg)
-    assert metrics.is_oos_summary is not None
+    # 3. ReportConfig 全量归因（含 MFE + ExitTiming + Symbol Attribution）
+    r_cfg = cqe.ReportConfig(risk_free_rate=0.02, theme="dark")
+    metrics = bt_w_run.analyze(config=r_cfg)
     assert metrics.avg_trade_efficiency is not None
     assert metrics.exit_timing is not None
     assert len(metrics.symbol_attribution) > 0
     m_json = json.loads(json.dumps(metrics.to_dict(), allow_nan=False))
-    assert m_json["is_oos_summary"]["in_sample"]["n_steps"] > 0
     assert m_json["exit_timing"]["n_valid_trades"] > 0
 
     # 4. Parquet 归档 + factor.export(raw_factor=..., raw_dtype="float32")
@@ -492,20 +487,26 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
     raw_factor[5:] = panel.adj_close[5:] / panel.adj_close[:-5] - 1.0
     fac_run = cqe.factor.run(raw_factor, panel, horizons=(1, 5), quantiles=2, tz="Asia/Shanghai")
 
-    compact_dark = cqe.ReportConfig.compact(theme="dark")
+    dark_report = r_cfg
     bt_bundle = bt_w_run.export(
-        tmp_path / "bt_pq", config=compact_dark, data_format="parquet", title="Compact BT"
+        tmp_path / "bt_pq",
+        config=cqe.EngineConfig(report=dark_report),
+        data_format="parquet",
+        title="Dark BT",
     )
     fac_bundle = fac_run.export(
         tmp_path / "fac_pq",
-        config=compact_dark,
+        config=cqe.EngineConfig(report=dark_report),
         data_format="parquet",
         raw_factor=raw_factor,
         raw_dtype="float32",
-        title="Compact Fac",
+        title="Dark Fac",
     )
     trig_bundle = trig_run.export(
-        tmp_path / "trig_pq", config=compact_dark, data_format="parquet", title="Compact Trig"
+        tmp_path / "trig_pq",
+        config=cqe.EngineConfig(report=dark_report),
+        data_format="parquet",
+        title="Dark Trig",
     )
 
     assert pl.read_parquet(bt_bundle["equity"]).height == n_steps
@@ -515,13 +516,155 @@ def test_from_df_events_signals_to_weights_and_parquet_compact_e2e(tmp_path: Pat
     assert raw_fac_df.height == int(np.sum(np.isfinite(raw_factor)))
     assert pl.read_parquet(trig_bundle["triggers"]).height == trig_res.total_triggers
 
-    # 5. 三类 compact + dark HTML 校验与 EngineConfig JSON 往返
+    # 5. 三类 dark HTML 校验与 EngineConfig JSON 往返
     for bundle in (bt_bundle, fac_bundle, trig_bundle):
         html = bundle["html"].read_text(encoding="utf-8")
         assert 'class="theme-dark"' in html
         assert "<svg" in html and "http://" not in html and "https://" not in html
 
-    eng_cfg = cqe.EngineConfig(backtest=bt_cfg, metrics=m_cfg, report=compact_dark)
+    eng_cfg = cqe.EngineConfig(backtest=bt_cfg, report=dark_report)
     eng_json = tmp_path / "engine.json"
     eng_cfg.to_json(eng_json)
     assert cqe.EngineConfig.from_file(eng_json) == eng_cfg
+
+
+def test_end_to_end_yaml_multisource_sop(tmp_path: Path, monkeypatch):
+    """验证完整 SOP 闭环：3 段 research.yaml -> load_config -> load_panel(cfg) -> Panel.tz 透传 -> export(config=cfg)"""
+    out_root = tmp_path / "outputs"
+    yaml_path = tmp_path / "research.yaml"
+    yaml_path.write_text(
+        f"""
+data:
+  source: qmt
+  benchmark:
+    table: aindex.kline.1d
+    symbol: sh.000300
+backtest:
+  initial_cash: 500000.0
+  start_date: 2024-01-01
+  end_date: 2024-03-01
+report:
+  dir: "{out_root.as_posix()}"
+  risk_free_rate: 0.02
+""",
+        encoding="utf-8",
+    )
+
+    rng = np.random.default_rng(7)
+    n_steps, n_symbols = 40, 4
+    day_ms = 86_400_000
+    dates = 1_704_067_200_000 + np.arange(n_steps, dtype=np.int64) * day_ms
+    symbols = ["sh.600000", "sz.000001", "sz.300001", "sh.688001"]
+    rets = rng.normal(0.001, 0.015, size=(n_steps, n_symbols))
+    base_close = 10.0 * np.cumprod(1.0 + rets, axis=0)
+    bench_close = (3000.0 * np.cumprod(1.0 + np.mean(rets, axis=1))).reshape(-1, 1)
+
+    class _FakeMR:
+        @staticmethod
+        def get_timezone(table_id: str, format: str = "auto") -> str:
+            return "Asia/Shanghai"
+
+    class _FakeAdjFactors:
+        def __init__(self, syms: List[str], mat: np.ndarray):
+            self.symbols = syms
+            self._mat = mat
+
+        def for_dates(self, target_dates: np.ndarray) -> np.ndarray:
+            assert len(target_dates) == self._mat.shape[0]
+            return self._mat
+
+    def _matrix(**kwargs: Any) -> _MockMatrixData:
+        tid = kwargs["table_id"]
+        scale = 1.02 if tid.endswith(".baostock") else 1.0
+        if tid.startswith("aindex."):
+            return _MockMatrixData(
+                dates=dates,
+                symbols=list(kwargs["symbols"]),
+                arrays={"close": bench_close * scale},
+            )
+        c = base_close * scale
+        return _MockMatrixData(
+            dates=dates,
+            symbols=symbols,
+            arrays={
+                "open": c,
+                "high": c * 1.01,
+                "low": c * 0.99,
+                "close": c,
+                "volume": np.full_like(c, 1_000_000.0),
+                "amount": c * 1_000_000.0,
+            },
+        )
+
+    def _resolve_modality_table(expected_category: str, **kwargs: Any):
+        mkt = kwargs["market"]
+        dom = kwargs["domain"]
+        freq = kwargs.get("freq")
+        src = kwargs.get("source") or "qmt"
+        if dom == "adj_factor":
+            return _FakeMR(), f"{mkt}.adj_factor.{src}", "parquet"
+        return _FakeMR(), f"{mkt}.{dom}.{freq}.raw.{src}", "parquet"
+
+    class _FakeTS:
+        matrix = staticmethod(_matrix)
+
+    class _FakeAdjuster:
+        @staticmethod
+        def load_factors(**kwargs: Any) -> _FakeAdjFactors:
+            return _FakeAdjFactors(
+                list(kwargs["symbols"]),
+                np.ones((n_steps, n_symbols), dtype=np.float64),
+            )
+
+    fake_data = types.ModuleType("cq.data")
+    fake_data.timeseries = _FakeTS()  # type: ignore[attr-defined]
+    fake_data.DataAdjuster = _FakeAdjuster()  # type: ignore[attr-defined]
+    fake_query = types.ModuleType("cq.data.service.query")
+    fake_query.resolve_modality_table = _resolve_modality_table  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cq.data", fake_data)
+    monkeypatch.setitem(sys.modules, "cq.data.service.query", fake_query)
+    monkeypatch.setenv(cqe.ENGINE_CONFIG_ENV, str(yaml_path))
+
+    strategy_name = "mom10_demo"
+
+    def mom10(p: cqe.Panel) -> np.ndarray:
+        out = np.full(p.shape, np.nan, dtype=np.float64)
+        if p.n_steps > 10:
+            out[10:] = p.adj_close[10:] / p.adj_close[:-10] - 1.0
+        return out
+
+    cfg = cqe.load_config()
+    summaries: Dict[str, Dict[str, Any]] = {}
+    for src_name in ("qmt", "baostock"):
+        panel = cqe.load_panel(
+            cfg,
+            table="ashare.kline.1d",
+            adj_factor="ashare.adj_factor",
+            source=src_name,
+        )
+        assert panel.tz == "Asia/Shanghai"
+        can_buy, can_sell = cqe.infer_limit_masks(panel)
+        panel = panel.with_tradable(can_buy=can_buy, can_sell=can_sell)
+
+        score = cqe.check_lookahead(mom10, panel, sample_steps=3)
+        weights = cqe.backtest.top_k_weights(score, k=2, rebalance_every=5)
+
+        bt = cqe.backtest.weights(
+            weights, panel, config=cfg.backtest, name=f"{strategy_name}/{src_name}"
+        )
+        bt.analyze(config=cfg.report)
+        assert bt.metrics.tz == "Asia/Shanghai"
+        files = bt.export(config=cfg)
+        assert files["markdown"].parent == out_root / strategy_name / src_name
+        assert files["equity"].suffix == ".parquet"
+        payload = json.loads(files["json"].read_text(encoding="utf-8"))
+        assert payload["metadata"]["version"]["schema"] == "1.0"
+        assert payload["metadata"]["type"] == "backtest"
+        assert payload["metadata"]["name"] == f"{strategy_name}/{src_name}"
+        assert "mom10_demo/" in files["markdown"].read_text(encoding="utf-8")
+        summaries[src_name] = payload["metadata"]
+
+    assert set(summaries.keys()) == {"qmt", "baostock"}
+    assert summaries["qmt"]["n_steps"] == n_steps
+    assert summaries["baostock"]["n_steps"] == n_steps
+    assert pl.read_parquet(out_root / strategy_name / "qmt" / "equity.parquet").height == n_steps

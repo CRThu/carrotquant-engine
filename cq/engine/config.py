@@ -1,21 +1,37 @@
 """
 统一强类型配置中心 (cq.engine.config)
 
-单点权威定义（SSOT）全引擎 4 个不可变配置模型：
-1. `BacktestConfig`: 撮合模式、交易成本、滑点、T+1 时区与持仓记录；
-2. `MetricsConfig`: 绩效无风险利率、频率/时区覆盖、MFE/ExitTiming/标的归因/分期表开关；
-3. `ReportConfig`: 主题、滚动窗口、图表降采样与大类（Tab 级）报表开关（默认全开，提供 `compact()` 预设）；
-4. `EngineConfig`: 顶层聚合根，组合 `backtest` / `metrics` / `report`，支持单文件 JSON/YAML 复现整条研究流水线。
+单点权威定义（SSOT）全引擎 3 段极简不可变配置模型与顶层聚合根：
+1. `DataConfig`（含可选 `BenchmarkConfig`）：`cqdata_config`、全局默认源或精确表名映射 `source`
+   与可选基准参考线 `benchmark`（主表与复权表由策略显式传入 `load_panel()`，零重复表名）；
+2. `BacktestConfig`：撮合模式、双边等率手续费、滑点、T+1、频率/时区与研究起止日期；
+3. `ReportConfig`：导出目录、明细格式、主题、无风险利率与展示密度参数；
+4. `EngineConfig`：顶层聚合根，仅包含 `data` / `backtest` / `report` 三段，支持单文件
+   JSON/YAML 加载（`load_config()`），无冗余 `tables` 字典与隐式默认市场。
 """
 
+from collections.abc import Mapping as AbcMapping
 from dataclasses import dataclass, field, fields as dataclass_fields
+from datetime import date as dt_date, datetime as dt_datetime
 import json
+import os
 from pathlib import Path
-from typing import Any, ClassVar, Dict, Literal, Mapping, Optional, Type, TypeVar, Union
+from types import MappingProxyType
+from typing import Any, ClassVar, Dict, Literal, Mapping, Optional, Tuple, Type, TypeVar, Union
 import numpy as np
 import yaml
 
 from cq.engine.time_utils import resolve_annualization_factor, validate_tz
+
+ENGINE_CONFIG_ENV: str = "CQENGINE_CONFIG"
+EXPORT_SUMMARY_FORMATS: Tuple[Literal["markdown", "json", "html"], ...] = (
+    "markdown",
+    "json",
+    "html",
+)
+ExportSummaryFormat = Literal["markdown", "json", "html"]
+ExportDataFormat = Literal["csv", "json", "parquet"]
+_VALID_EXPORT_DATA_FORMATS: Tuple[ExportDataFormat, ...] = ("csv", "json", "parquet")
 
 _T = TypeVar("_T", bound="_SerializableConfig")
 
@@ -29,9 +45,13 @@ def _write_config_text(text: str, path: Optional[Union[str, Path]]) -> str:
 
 
 def _normalize_value(val: Any) -> Any:
-    """将嵌套配置与 NumPy 标量递归归一化为原生 Python 类型，确保 JSON/YAML 序列化零异常"""
+    """将嵌套配置、不可变映射、元组与 NumPy 标量递归归一化为原生 Python 类型"""
     if isinstance(val, _SerializableConfig):
         return val.to_dict()
+    if isinstance(val, AbcMapping):
+        return {str(k): _normalize_value(v) for k, v in val.items()}
+    if isinstance(val, tuple):
+        return [_normalize_value(v) for v in val]
     if isinstance(val, np.bool_):
         return bool(val)
     if isinstance(val, np.integer):
@@ -50,7 +70,6 @@ def _validate_finite_float(
     max_val: Optional[float] = None,
     strict_max: bool = False,
 ) -> None:
-    """强类型校验有限浮点字段，拒绝 bool、字符串、None 与 NaN/Inf"""
     if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
         raise ValueError(f"{name} 必须为有限数值，实际为 {val!r}。")
     fval = float(val)
@@ -67,7 +86,6 @@ def _validate_finite_float(
 
 
 def _validate_int(val: Any, name: str, *, min_val: int = 1) -> None:
-    """强类型校验整数下界，拒绝 bool 与非整数类型"""
     if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < min_val:
         raise ValueError(f"{name} 必须为 >= {min_val} 的整数，实际为 {val!r}。")
 
@@ -75,6 +93,46 @@ def _validate_int(val: Any, name: str, *, min_val: int = 1) -> None:
 def _validate_bool(val: Any, name: str) -> None:
     if not isinstance(val, bool):
         raise TypeError(f"{name} 必须为 bool，实际为 {type(val).__name__}。")
+
+
+def _validate_non_empty_str(val: Any, name: str) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{name} 必须为非空字符串，实际为 {val!r}。")
+    return val.strip()
+
+
+def _validate_optional_str(val: Any, name: str) -> Optional[str]:
+    if val is None:
+        return None
+    return _validate_non_empty_str(val, name)
+
+
+def _normalize_source_cfg(val: Any) -> Optional[Union[str, Mapping[str, str]]]:
+    """将 data.source 归一化为单源字符串、精确表全名映射（只读）或 None（无默认兜底/前缀推导）"""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        return _validate_non_empty_str(val, "data.source")
+    if isinstance(val, AbcMapping):
+        out: Dict[str, str] = {}
+        for k, v in val.items():
+            clean_k = _validate_non_empty_str(k, "data.source 键名").lower()
+            out[clean_k] = _validate_non_empty_str(v, f"data.source[{clean_k!r}]")
+        return MappingProxyType(out)
+    raise TypeError(
+        f"data.source 必须为字符串、映射或 None，实际为 {type(val).__name__}。"
+    )
+
+
+def _validate_optional_date_str(val: Any, name: str) -> Optional[str]:
+    """兼容 YAML 未加引号的 YYYY-MM-DD（yaml.safe_load 解析为 datetime.date）归一化为 ISO 字符串。"""
+    if val is None:
+        return None
+    if isinstance(val, dt_datetime):
+        return val.isoformat()
+    if isinstance(val, dt_date):
+        return val.isoformat()
+    return _validate_non_empty_str(val, name)
 
 
 class _SerializableConfig:
@@ -102,25 +160,21 @@ class _SerializableConfig:
         return cls(**filtered)  # type: ignore[return-value]
 
     def to_json(self, path: Optional[Union[str, Path]] = None, *, indent: int = 2) -> str:
-        """序列化为 JSON 字符串，可选写入文件"""
         text = json.dumps(self.to_dict(), ensure_ascii=False, indent=indent, allow_nan=False)
         return _write_config_text(text, path)
 
     @classmethod
     def from_json(cls: Type[_T], text: str) -> _T:
-        """从 JSON 文本反序列化构建配置（读取文件请使用 `from_file`）"""
         if not isinstance(text, str):
             raise TypeError(f"text 必须为 JSON 字符串，实际为 {type(text).__name__}。")
         return cls.from_dict(json.loads(text))
 
     def to_yaml(self, path: Optional[Union[str, Path]] = None) -> str:
-        """序列化为 YAML 字符串，可选写入文件"""
         text = yaml.safe_dump(self.to_dict(), allow_unicode=True, sort_keys=False)
         return _write_config_text(text, path)
 
     @classmethod
     def from_yaml(cls: Type[_T], text: str) -> _T:
-        """从 YAML 文本反序列化构建配置（读取文件请使用 `from_file`）"""
         if not isinstance(text, str):
             raise TypeError(f"text 必须为 YAML 字符串，实际为 {type(text).__name__}。")
         parsed = yaml.safe_load(text)
@@ -128,7 +182,6 @@ class _SerializableConfig:
 
     @classmethod
     def from_file(cls: Type[_T], path: Union[str, Path]) -> _T:
-        """按文件扩展名（.json / .yaml / .yml）加载配置文件"""
         p = Path(path)
         suffix = p.suffix.lower()
         if suffix == ".json":
@@ -141,24 +194,82 @@ class _SerializableConfig:
 
 
 @dataclass(frozen=True)
-class BacktestConfig(_SerializableConfig):
-    """回测配置单一事实来源（SSOT，支持直接传参或从 JSON/YAML/dict 反序列化）"""
+class BenchmarkConfig(_SerializableConfig):
+    """可选 1D 基准参考线配置（不混入主表股票池）"""
 
-    # BacktestResult.config 附带的执行元字段，反序列化为 BacktestConfig 时安全忽略
+    table: str
+    symbol: str
+    source: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "table", _validate_non_empty_str(self.table, "data.benchmark.table")
+        )
+        object.__setattr__(
+            self, "symbol", _validate_non_empty_str(self.symbol, "data.benchmark.symbol")
+        )
+        object.__setattr__(
+            self, "source", _validate_optional_str(self.source, "data.benchmark.source")
+        )
+
+
+@dataclass(frozen=True)
+class DataConfig(_SerializableConfig):
+    """数据源与可选基准配置（表与复权由策略显式传入 load_panel，零重复表名）"""
+
+    cqdata_config: Optional[str] = None
+    source: Optional[Union[str, Mapping[str, str]]] = None
+    benchmark: Optional[BenchmarkConfig] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "cqdata_config",
+            _validate_optional_str(self.cqdata_config, "data.cqdata_config"),
+        )
+        object.__setattr__(self, "source", _normalize_source_cfg(self.source))
+        if self.benchmark is not None and not isinstance(self.benchmark, BenchmarkConfig):
+            raise TypeError(
+                f"data.benchmark 必须为 BenchmarkConfig 实例或 None，实际为 {type(self.benchmark).__name__}。"
+            )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "DataConfig":
+        if not isinstance(data, Mapping):
+            raise TypeError(f"config 字典必须为 Mapping，实际为 {type(data).__name__}。")
+        valid_keys = {f.name for f in dataclass_fields(cls)}  # type: ignore[arg-type]
+        unknown = set(data.keys()) - valid_keys
+        if unknown:
+            raise ValueError(f"DataConfig 包含未知配置键: {sorted(unknown)}")
+        raw_bench = data.get("benchmark")
+        bench_obj: Optional[BenchmarkConfig]
+        if raw_bench is None:
+            bench_obj = None
+        elif isinstance(raw_bench, BenchmarkConfig):
+            bench_obj = raw_bench
+        else:
+            bench_obj = BenchmarkConfig.from_dict(raw_bench)
+        kwargs: Dict[str, Any] = {k: v for k, v in data.items() if k != "benchmark"}
+        kwargs["benchmark"] = bench_obj
+        return cls(**kwargs)
+
+
+@dataclass(frozen=True)
+class BacktestConfig(_SerializableConfig):
+    """回测撮合与交易成本配置（同时作为 freq / tz / 起止日期唯一事实来源）"""
+
     _IGNORED_META_KEYS: ClassVar[frozenset[str]] = frozenset({"route", "normalize"})
 
     initial_cash: float = 1_000_000.0
     matching_mode: Literal["open", "close"] = "open"
     commission_rate: float = 0.0003
-    min_commission: float = 5.0
-    stamp_duty_rate: float = 0.0005
     slippage: float = 0.0002
-    lot_size: int = 100
     max_volume_ratio: float = 0.1
     enable_t1: bool = True
     freq: str = "1d"
-    tz: str = "UTC"
-    record_positions: bool = True
+    tz: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
 
     def __post_init__(self) -> None:
         _validate_finite_float(self.initial_cash, "initial_cash", min_val=0.0, strict_min=True)
@@ -167,152 +278,78 @@ class BacktestConfig(_SerializableConfig):
                 f"matching_mode 必须为 'open' 或 'close'，实际为 '{self.matching_mode}'。"
             )
         _validate_finite_float(self.commission_rate, "commission_rate", min_val=0.0)
-        _validate_finite_float(self.min_commission, "min_commission", min_val=0.0)
-        _validate_finite_float(self.stamp_duty_rate, "stamp_duty_rate", min_val=0.0)
         _validate_finite_float(
             self.slippage, "slippage", min_val=0.0, max_val=1.0, strict_max=True
         )
-        _validate_int(self.lot_size, "lot_size", min_val=1)
         _validate_finite_float(self.max_volume_ratio, "max_volume_ratio", min_val=0.0)
         _validate_bool(self.enable_t1, "enable_t1")
         resolve_annualization_factor(self.freq)
-        validate_tz(self.tz)
-        _validate_bool(self.record_positions, "record_positions")
-
-
-@dataclass(frozen=True)
-class MetricsConfig(_SerializableConfig):
-    """绩效评估配置（默认全开，支持代码构造与 JSON/YAML 文件复用）"""
-
-    risk_free_rate: float = 0.0
-    freq: Optional[str] = None
-    annualization_factor: Optional[float] = None
-    tz: Optional[str] = None
-    enable_mfe: bool = True
-    enable_exit_timing: bool = True
-    exit_timing_steps: int = 10
-    enable_symbol_attribution: bool = True
-    enable_period_tables: bool = True
-    split_date: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        _validate_finite_float(self.risk_free_rate, "risk_free_rate")
-        if self.freq is not None:
-            resolve_annualization_factor(self.freq)
-        if self.annualization_factor is not None:
-            resolve_annualization_factor("1d", self.annualization_factor)
         if self.tz is not None:
-            validate_tz(self.tz)
-        if self.split_date is not None and (
-            not isinstance(self.split_date, str) or not self.split_date.strip()
-        ):
-            raise ValueError(
-                f"split_date 必须为非空日期字符串或 None，实际为 {self.split_date!r}。"
-            )
-        for flag_name in (
-            "enable_mfe",
-            "enable_exit_timing",
-            "enable_symbol_attribution",
-            "enable_period_tables",
-        ):
-            _validate_bool(getattr(self, flag_name), flag_name)
-        _validate_int(self.exit_timing_steps, "exit_timing_steps", min_val=1)
-
-
-_REPORT_SECTION_FIELDS = (
-    "overview",
-    "bt_curves",
-    "bt_trades",
-    "bt_positions",
-    "bt_periods",
-    "factor_ic",
-    "factor_quantiles",
-    "factor_quality",
-    "trigger_event",
-    "trigger_quality",
-    "trigger_periods",
-)
+            tz_clean = _validate_non_empty_str(self.tz, "tz")
+            validate_tz(tz_clean)
+            object.__setattr__(self, "tz", tz_clean)
+        object.__setattr__(
+            self, "start_date", _validate_optional_date_str(self.start_date, "start_date")
+        )
+        object.__setattr__(
+            self, "end_date", _validate_optional_date_str(self.end_date, "end_date")
+        )
 
 
 @dataclass(frozen=True)
 class ReportConfig(_SerializableConfig):
-    """报表渲染配置（按大类 / Tab 级 bool 开关，支持 JSON/YAML 复用与 `compact()` 极简预设）"""
+    """统一评估、报表渲染与导出配置（合并原 metrics / report / export）"""
 
+    dir: Optional[str] = None
+    data_format: ExportDataFormat = "parquet"
     theme: Literal["light", "dark"] = "light"
+    risk_free_rate: float = 0.0
     rolling_window: int = 60
     top_n_symbols: int = 10
     max_chart_points: int = 500
 
-    # 通用与三类报告大类（Tab 级）开关
-    overview: bool = True
-    bt_curves: bool = True
-    bt_trades: bool = True
-    bt_positions: bool = True
-    bt_periods: bool = True
-    factor_ic: bool = True
-    factor_quantiles: bool = True
-    factor_quality: bool = True
-    trigger_event: bool = True
-    trigger_quality: bool = True
-    trigger_periods: bool = True
-
     def __post_init__(self) -> None:
+        object.__setattr__(self, "dir", _validate_optional_str(self.dir, "report.dir"))
+        if self.data_format not in _VALID_EXPORT_DATA_FORMATS:
+            raise ValueError(
+                f"report.data_format 必须为 {list(_VALID_EXPORT_DATA_FORMATS)} 之一，"
+                f"实际为 {self.data_format!r}。"
+            )
         if self.theme not in ("light", "dark"):
             raise ValueError(f"theme 必须为 'light' 或 'dark'，实际为 {self.theme!r}。")
+        _validate_finite_float(self.risk_free_rate, "risk_free_rate")
         _validate_int(self.rolling_window, "rolling_window", min_val=2)
         _validate_int(self.top_n_symbols, "top_n_symbols", min_val=1)
         _validate_int(self.max_chart_points, "max_chart_points", min_val=10)
-        for sec_name in _REPORT_SECTION_FIELDS:
-            _validate_bool(getattr(self, sec_name), f"ReportConfig.{sec_name}")
-
-    @classmethod
-    def compact(cls, *, theme: Literal["light", "dark"] = "light") -> "ReportConfig":
-        """极简核心视图预设：保留概览与核心主 Tab，关闭次级钻取 Tab"""
-        return cls(
-            theme=theme,
-            overview=True,
-            bt_curves=True,
-            bt_trades=False,
-            bt_positions=False,
-            bt_periods=False,
-            factor_ic=True,
-            factor_quantiles=True,
-            factor_quality=False,
-            trigger_event=True,
-            trigger_quality=False,
-            trigger_periods=False,
-        )
 
 
 @dataclass(frozen=True)
 class EngineConfig(_SerializableConfig):
-    """顶层研究流水线配置聚合根（SSOT），单份 JSON/YAML 复现整条研究流水线"""
+    """顶层研究流水线配置聚合根（SSOT，仅 data / backtest / report 三段）"""
 
+    data: DataConfig = field(default_factory=DataConfig)
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
-    metrics: MetricsConfig = field(default_factory=MetricsConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.backtest, BacktestConfig):
-            raise TypeError(
-                f"backtest 必须为 BacktestConfig 实例，实际为 {type(self.backtest).__name__}。"
-            )
-        if not isinstance(self.metrics, MetricsConfig):
-            raise TypeError(
-                f"metrics 必须为 MetricsConfig 实例，实际为 {type(self.metrics).__name__}。"
-            )
-        if not isinstance(self.report, ReportConfig):
-            raise TypeError(
-                f"report 必须为 ReportConfig 实例，实际为 {type(self.report).__name__}。"
-            )
+        for name, expected in (
+            ("data", DataConfig),
+            ("backtest", BacktestConfig),
+            ("report", ReportConfig),
+        ):
+            val = getattr(self, name)
+            if not isinstance(val, expected):
+                raise TypeError(
+                    f"{name} 必须为 {expected.__name__} 实例，实际为 {type(val).__name__}。"
+                )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "EngineConfig":
         if not isinstance(data, Mapping):
             raise TypeError(f"config 字典必须为 Mapping，实际为 {type(data).__name__}。")
         sub_types: Dict[str, Type[_SerializableConfig]] = {
+            "data": DataConfig,
             "backtest": BacktestConfig,
-            "metrics": MetricsConfig,
             "report": ReportConfig,
         }
         unknown = set(data.keys()) - set(sub_types.keys())
@@ -328,3 +365,17 @@ class EngineConfig(_SerializableConfig):
             else:
                 kwargs[key] = sub_cls.from_dict(raw)
         return cls(**kwargs)
+
+
+def load_config(
+    path: Optional[Union[str, Path]] = None,
+    *,
+    env_var: str = ENGINE_CONFIG_ENV,
+) -> EngineConfig:
+    """加载统一研究配置 YAML/JSON（显式 path 优先；未传时读取环境变量 `CQENGINE_CONFIG`）"""
+    if path is not None:
+        return EngineConfig.from_file(path)
+    env_path = os.environ.get(env_var, "").strip()
+    if not env_path:
+        raise ValueError(f"未指定配置文件路径，且环境变量 {env_var} 未设置。")
+    return EngineConfig.from_file(env_path)

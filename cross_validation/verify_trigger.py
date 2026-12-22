@@ -207,13 +207,13 @@ def _verify_single_trigger_case(
             files = trig_run.export(Path(tmpdir) / "csv", data_format="csv")
             rep_json = json.loads(files["json"].read_text(encoding="utf-8"))
             trig_df = pl.read_csv(files["triggers"])
-            suite.check_equal(case, "bundle.report_type", rep_json["report_type"], "trigger")
-            suite.check_equal(case, "bundle.schema_version", rep_json["schema_version"], "2.0")
+            suite.check_equal(case, "bundle.report_type", rep_json["metadata"]["type"], "trigger")
+            suite.check_equal(case, "bundle.schema_version", rep_json["metadata"]["version"]["schema"], "1.0")
             suite.check_equal(case, "bundle.triggers_rows", trig_df.height, ref_total)
             suite.check_close(
                 case,
                 "bundle.json_mean_ret_h5",
-                rep_json["summary"]["horizon_stats"]["5"]["mean_return"],
+                rep_json["tables"]["horizons"]["5"]["mean"],
                 trig_res.horizon_stats[5]["mean_return"],
                 atol=1e-12,
             )
@@ -259,6 +259,30 @@ def _verify_single_trigger_case(
                 )
             pq_files = trig_run.export(Path(tmpdir) / "pq", data_format="parquet")
             suite.check_equal(case, "bundle.pq_triggers_rows", pl.read_parquet(pq_files["triggers"]).height, ref_total)
+            # 独立核对逐 Bar long_count / short_count 拆分与 trigger_count 守恒
+            sf_df = pl.read_parquet(pq_files["series"])
+            ref_long_cnt = np.zeros(t_len, dtype=np.int64)
+            ref_short_cnt = np.zeros(t_len, dtype=np.int64)
+            np.add.at(ref_long_cnt, t_idx[dirs > 0.0], 1)
+            np.add.at(ref_short_cnt, t_idx[dirs < 0.0], 1)
+            suite.check_equal(
+                case,
+                "series.long_count_exact",
+                bool(np.array_equal(sf_df["long_count"].to_numpy(), ref_long_cnt)),
+                True,
+            )
+            suite.check_equal(
+                case,
+                "series.short_count_exact",
+                bool(np.array_equal(sf_df["short_count"].to_numpy(), ref_short_cnt)),
+                True,
+            )
+            suite.check_equal(
+                case,
+                "series.count_conservation",
+                bool(np.array_equal(sf_df["trigger_count"].to_numpy(), ref_long_cnt + ref_short_cnt)),
+                True,
+            )
 
 
 def run_trigger_verification(ds: SampleDataset) -> VerificationSuite:

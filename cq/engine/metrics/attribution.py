@@ -1,5 +1,5 @@
 """
-回撤、滚动夏普、毛净值、分期表、基准归因、IS/OOS 与交易归因计算 (cq.engine.metrics.attribution)
+回撤、滚动夏普、毛净值、分期表、基准归因与交易归因计算 (cq.engine.metrics.attribution)
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -7,7 +7,8 @@ import numpy as np
 import polars as pl
 
 from cq.engine.panel_ops import nan_safe_float
-from cq.engine.time_utils import parse_date_to_ms, ts_to_iso_str, validate_tz
+from cq.engine.result import compute_cum_fees
+from cq.engine.time_utils import ts_to_iso_str, validate_tz
 
 
 def _safe_period_returns(curve: np.ndarray) -> np.ndarray:
@@ -85,15 +86,11 @@ def compute_gross_nav(
     trade_steps: np.ndarray,
     trade_fees: np.ndarray,
 ) -> np.ndarray:
-    """基于逐笔累计已付费用还原费前毛净值曲线（零额外回测开销，直观展示费用侵蚀）"""
+    """基于逐笔累计已付费用还原费前毛净值曲线（复用 result.compute_cum_fees SSOT）"""
     n = equity.size
     if n == 0 or initial_cash <= 0.0:
         return np.empty(0, dtype=np.float64)
-    bar_fees = np.zeros(n, dtype=np.float64)
-    if trade_steps.size > 0:
-        valid_t = (trade_steps >= 0) & (trade_steps < n)
-        np.add.at(bar_fees, trade_steps[valid_t], trade_fees[valid_t])
-    return (equity + np.cumsum(bar_fees)) / float(initial_cash)
+    return (equity + compute_cum_fees(n, trade_steps, trade_fees)) / float(initial_cash)
 
 
 def _compute_max_underwater_steps(dd_series: np.ndarray) -> int:
@@ -359,126 +356,6 @@ def _compute_top_drawdowns(
     return [{**ep, "rank": rank} for rank, ep in enumerate(episodes[:top_k], start=1)]
 
 
-def _summarize_equity_segment(
-    dates: np.ndarray,
-    equity: np.ndarray,
-    ann_factor: float,
-    risk_free_rate: float,
-    tz: str,
-    *,
-    prev_equity: Optional[float] = None,
-) -> Dict[str, Any]:
-    """计算净值子区间的核心绩效摘要（供 IS/OOS 对比，复用 _safe_period_returns）"""
-    n = equity.size
-    start_s = ts_to_iso_str(int(dates[0]), "%Y-%m-%d", tz=tz) if n > 0 else ""
-    end_s = ts_to_iso_str(int(dates[-1]), "%Y-%m-%d", tz=tz) if n > 0 else ""
-    base_eq = (
-        float(prev_equity)
-        if (prev_equity is not None and np.isfinite(prev_equity) and prev_equity > 0.0)
-        else (float(equity[0]) if n > 0 else float("nan"))
-    )
-    if n == 0 or not (np.isfinite(base_eq) and base_eq > 0.0):
-        return {
-            "n_steps": int(n),
-            "start_date": start_s,
-            "end_date": end_s,
-            "total_return": float("nan"),
-            "annualized_return": float("nan"),
-            "annualized_volatility": float("nan"),
-            "sharpe_ratio": float("nan"),
-            "max_drawdown": float("nan"),
-            "calmar_ratio": float("nan"),
-            "daily_win_rate": float("nan"),
-        }
-
-    eq_with_base = (
-        np.concatenate((np.array([base_eq], dtype=np.float64), equity))
-        if prev_equity is not None
-        else equity
-    )
-    span_steps = eq_with_base.size - 1
-    if span_steps < 1:
-        return {
-            "n_steps": int(n),
-            "start_date": start_s,
-            "end_date": end_s,
-            "total_return": 0.0,
-            "annualized_return": 0.0,
-            "annualized_volatility": 0.0,
-            "sharpe_ratio": 0.0,
-            "max_drawdown": 0.0,
-            "calmar_ratio": 0.0,
-            "daily_win_rate": 0.0,
-        }
-
-    total_ret = float(eq_with_base[-1] / base_eq - 1.0)
-    ann_ret = -1.0 if total_ret <= -1.0 else float((1.0 + total_ret) ** (ann_factor / span_steps) - 1.0)
-    rets = _safe_period_returns(eq_with_base)
-    sd = float(np.std(rets, ddof=1)) if rets.size >= 2 else 0.0
-    ann_vol = float(sd * np.sqrt(ann_factor))
-    rf_step = risk_free_rate / ann_factor
-    sharpe = float((np.mean(rets) - rf_step) / sd * np.sqrt(ann_factor)) if sd > 1e-12 else 0.0
-    _, mdd, _, _, _ = compute_drawdown_series(eq_with_base)
-    calmar = float(ann_ret / abs(mdd)) if mdd < -1e-12 else 0.0
-    win_rate = float(np.mean(rets > 0.0)) if rets.size > 0 else 0.0
-    return {
-        "n_steps": int(n),
-        "start_date": start_s,
-        "end_date": end_s,
-        "total_return": total_ret,
-        "annualized_return": ann_ret,
-        "annualized_volatility": ann_vol,
-        "sharpe_ratio": sharpe,
-        "max_drawdown": float(mdd),
-        "calmar_ratio": calmar,
-        "daily_win_rate": win_rate,
-    }
-
-
-def _compute_is_oos_summary(
-    dates: np.ndarray,
-    equity: np.ndarray,
-    split_date: str,
-    ann_factor: float,
-    risk_free_rate: float,
-    tz: str,
-) -> Optional[Dict[str, Any]]:
-    """按目标时区自然日将净值曲线切分为样本内 (IS) 与样本外 (OOS) 两段并计算连乘守恒的对比绩效"""
-    n = equity.size
-    if n < 4:
-        return None
-    clean_s = split_date.strip()
-    if len(clean_s) == 10 and clean_s[4] == "-" and clean_s[7] == "-":
-        split_ms = int(
-            pl.Series("_d", [clean_s])
-            .str.strptime(pl.Datetime("ms"), "%Y-%m-%d")
-            .dt.replace_time_zone(tz)
-            .dt.convert_time_zone("UTC")
-            .cast(pl.Int64)
-            .item()
-        )
-    else:
-        split_ms = parse_date_to_ms(clean_s)
-    split_step = int(np.searchsorted(dates, split_ms, side="left"))
-    if split_step < 2 or split_step > n - 2:
-        return None
-    return {
-        "split_date": split_date,
-        "split_step": split_step,
-        "in_sample": _summarize_equity_segment(
-            dates[:split_step], equity[:split_step], ann_factor, risk_free_rate, tz
-        ),
-        "out_of_sample": _summarize_equity_segment(
-            dates[split_step:],
-            equity[split_step:],
-            ann_factor,
-            risk_free_rate,
-            tz,
-            prev_equity=float(equity[split_step - 1]),
-        ),
-    }
-
-
 def _compute_mfe_efficiency(
     adj_high: np.ndarray,
     rt_sym: np.ndarray,
@@ -487,13 +364,21 @@ def _compute_mfe_efficiency(
     rt_entry_price: np.ndarray,
     rt_exit_price: np.ndarray,
     matching_mode: str = "open",
-) -> Tuple[Optional[float], Optional[float]]:
-    """计算 MFE 捕获效率（均值与中位数，严格按 matching_mode 界定持仓期最高价窗口）"""
+    adj_low: Optional[np.ndarray] = None,
+) -> Tuple[Optional[float], Optional[float], np.ndarray, np.ndarray, np.ndarray]:
+    """
+    单趟计算每笔平仓回合的 MAE / MFE / MFE 捕获效率及全局均值与中位数
+    （严格按 matching_mode 界定持仓期极值窗口，同时服务汇总指标与 round_trips 明细表）。
+    """
     n_rt = rt_sym.size
+    rt_mae = np.full(n_rt, np.nan, dtype=np.float64)
+    rt_mfe = np.full(n_rt, np.nan, dtype=np.float64)
+    rt_eff = np.full(n_rt, np.nan, dtype=np.float64)
     if n_rt == 0 or adj_high.ndim != 2 or adj_high.shape[0] == 0:
-        return None, None
+        return None, None, rt_mae, rt_mfe, rt_eff
 
     t_len, n_sym = adj_high.shape
+    has_low = adj_low is not None and adj_low.shape == adj_high.shape
     effs: List[float] = []
     for i in range(n_rt):
         s_idx = int(rt_sym[i])
@@ -503,9 +388,10 @@ def _compute_mfe_efficiency(
         x_st = int(rt_exit_step[i])
         ep = float(rt_entry_price[i])
         xp = float(rt_exit_price[i])
-        if not (np.isfinite(ep) and np.isfinite(xp)):
+        if not (np.isfinite(ep) and np.isfinite(xp) and ep > 0.0):
             continue
         max_high = max(ep, xp)
+        min_low = min(ep, xp)
         if e_st < x_st:
             lo, hi = (
                 (max(0, e_st), min(t_len, x_st))
@@ -513,20 +399,28 @@ def _compute_mfe_efficiency(
                 else (max(0, e_st + 1), min(t_len, x_st + 1))
             )
             if lo < hi:
-                seg = adj_high[lo:hi, s_idx]
-                fin_seg = seg[np.isfinite(seg)]
-                if fin_seg.size > 0:
-                    max_high = max(max_high, float(np.max(fin_seg)))
+                seg_h = adj_high[lo:hi, s_idx]
+                fin_h = seg_h[np.isfinite(seg_h)]
+                if fin_h.size > 0:
+                    max_high = max(max_high, float(np.max(fin_h)))
+                if has_low and adj_low is not None:
+                    seg_l = adj_low[lo:hi, s_idx]
+                    fin_l = seg_l[np.isfinite(seg_l) & (seg_l > 0.0)]
+                    if fin_l.size > 0:
+                        min_low = min(min_low, float(np.min(fin_l)))
         mfe_gain = max_high - ep
+        rt_mfe[i] = mfe_gain / ep
+        rt_mae[i] = (min_low - ep) / ep
         if np.isfinite(mfe_gain) and mfe_gain > 1e-12:
             eff = (xp - ep) / mfe_gain
             if np.isfinite(eff):
+                rt_eff[i] = eff
                 effs.append(float(eff))
 
     if not effs:
-        return None, None
+        return None, None, rt_mae, rt_mfe, rt_eff
     arr = np.asarray(effs, dtype=np.float64)
-    return float(np.mean(arr)), float(np.median(arr))
+    return float(np.mean(arr)), float(np.median(arr)), rt_mae, rt_mfe, rt_eff
 
 
 def _compute_exit_timing(

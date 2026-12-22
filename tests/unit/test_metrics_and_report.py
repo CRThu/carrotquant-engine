@@ -223,9 +223,7 @@ class TestMetricsAndEdgeCases:
             _trade_price=np.array([10.0, 11.0]),
             _trade_fee=np.array([0.0, 0.0]),
         )
-        m_up = analyze_backtest(
-            res_up, config=cqe.MetricsConfig(annualization_factor=252.0, tz="Asia/Shanghai")
-        )
+        m_up = analyze_backtest(res_up)
         assert np.isinf(m_up.sortino_ratio)
         assert np.isinf(m_up.profit_factor)
         assert m_up.benchmark_metrics is not None
@@ -239,12 +237,10 @@ class TestMetricsAndEdgeCases:
         # 非法参数校验
         with pytest.raises(TypeError, match="BacktestResult"):
             analyze_backtest("bad")  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="MetricsConfig"):
+        with pytest.raises(TypeError, match="ReportConfig"):
             analyze_backtest(res_up, config="bad")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="risk_free_rate"):
-            cqe.MetricsConfig(risk_free_rate=np.nan)
-        with pytest.raises(ValueError, match="annualization_factor"):
-            cqe.MetricsConfig(annualization_factor=0.0)
+            analyze_backtest(res_up, risk_free_rate=np.nan)
         with pytest.raises(ValueError, match="benchmark"):
             analyze_backtest(res_up, benchmark=np.ones(2))
 
@@ -261,9 +257,7 @@ class TestMetricsAndEdgeCases:
             matching_mode="open",
         )
         bench_gap = np.array([np.nan, 100.0, np.nan, 125.0, 125.0, 125.0])
-        m_gap = analyze_backtest(
-            res_b, config=cqe.MetricsConfig(annualization_factor=252.0), benchmark=bench_gap
-        )
+        m_gap = analyze_backtest(res_b, benchmark=bench_gap)
         assert m_gap.benchmark_metrics is not None
         assert m_gap.benchmark_metrics["benchmark_return"] == pytest.approx(0.25)
         # 策略净值不变、基准从 100 涨至 125 -> 相对净值从 1.0 跌至 0.8 -> 超额回撤 -20%
@@ -299,6 +293,15 @@ class TestReportsMarkdownAndHtml:
         assert "<svg " in html and "<polyline " in html and "<polygon " in html
         assert "月度收益热力图" in html
         assert "基准归因" in html
+        assert "年化换手 (单边)" in html
+        assert "累计手续费曲线" in html
+        assert "平仓回合 MAE vs MFE 极值散点图" in html
+        assert "卖出时机评估 (Exit Timing" in html
+        assert "后续中位收益" in html
+        assert "标的已实现盈亏贡献榜" in html
+        assert "累计费用" in html
+        assert "执行截断与风控统计" in html
+        assert "均笔 / 占毛利" in md and "均笔 / 占毛利" in html
         assert 'role="tablist"' in html and 'id="panel-overview"' in html
         # 零外部 CDN 依赖（允许离线内联 <script> 与 Markdown 摘要脚本块）
         assert "http://" not in html and "https://" not in html
@@ -314,20 +317,27 @@ class TestReportsMarkdownAndHtml:
         html_cont = fac_run.to_html(path=p_cont, title="Cont Factor")
         assert p_cont.exists()
         assert "多周期 IC / RankIC 与多空总表" in html_cont
+        assert "多周期分层单期均值收益" in html_cont
         assert "Top 分组纯多头超额" in html_cont
         assert "多空与 Top 超额累计净值" in html_cont
         assert "分组累计净值曲线" in html_cont
         assert "因子值全样本分布摘要" in html_cont
+        assert "P01 / P05 / P25 / P50 / P75 / P95 / P99" in fac_run.to_markdown(title="Cont Factor")
         assert "<svg " in html_cont
 
-        # 离散事件 HTML
+        # 离散事件 HTML（含多空双向拆分与分色曲线）
         disc_sig = np.zeros(panel.shape, dtype=np.float64)
         disc_sig[5, 0] = 1.0
         disc_sig[12, 1] = -1.0
         trig_run = cqe.trigger.run(disc_sig, panel, horizons=(1, 5))
         trig_res = trig_run.result
+        md_disc = trig_run.to_markdown(title="Disc Event")
         html_disc = trig_run.to_html(title="Disc Event")
         assert "离散事件远期收益与 MAE/MFE" in html_disc
+        assert "多空方向拆分" in md_disc and "多空方向拆分" in html_disc
+        assert "有效间隔样本" in md_disc
+        assert "做多触发" in html_disc and "做空触发" in html_disc
+        assert "可交易过滤:" in html_disc and "覆盖率:" in html_disc
         assert "事件研究路径" in html_disc
         assert "可交易过滤拦截诊断" in html_disc
         assert "http://" not in html_disc and "https://" not in html_disc
@@ -416,7 +426,7 @@ class TestExactFinancialFormulasAndTimezone:
             benchmark=bench,
             config={"freq": "1d", "tz": "UTC"},
         )
-        m = analyze_backtest(res, config=cqe.MetricsConfig(risk_free_rate=rf))
+        m = analyze_backtest(res, risk_free_rate=rf)
 
         # 手工解析真值
         exp_std = float(np.std(rs, ddof=1))
@@ -491,7 +501,7 @@ class TestExactFinancialFormulasAndTimezone:
 
         # 非法 tz 包装为 ValueError
         with pytest.raises(ValueError, match="时区"):
-            cqe.MetricsConfig(tz="Bad/Timezone")
+            cqe.BacktestConfig(tz="Bad/Timezone")
 
     def test_close_mode_day0_drawdown_and_trigger_to_markdown(self):
         # P1-4: close 模式首根 Bar 成交扣费导致 equity[0] < initial_cash，应计入最大回撤
@@ -562,45 +572,26 @@ class TestV21MetricsConfigAndBundles:
             config=cqe.BacktestConfig(
                 initial_cash=10_000.0,
                 commission_rate=0.0,
-                min_commission=0.0,
-                stamp_duty_rate=0.0,
                 slippage=0.0,
-                lot_size=1,
                 enable_t1=False,
             ),
         )
-        m_full = bt_run.analyze(config=cqe.MetricsConfig(exit_timing_steps=2))
+        m_full = bt_run.analyze(config=cqe.ReportConfig())
         assert m_full.n_closed_trades == 1
         assert m_full.avg_trade_efficiency == pytest.approx(0.4, abs=1e-12)
         assert m_full.median_trade_efficiency == pytest.approx(0.4, abs=1e-12)
         assert m_full.exit_timing is not None
-        assert m_full.exit_timing["horizon_steps"] == [1, 2]
+        assert m_full.exit_timing["horizon_steps"] == list(range(1, 11))
         assert m_full.exit_timing["n_valid_trades"] == 1
         assert m_full.exit_timing["mean_returns"][0] == pytest.approx(0.10, abs=1e-12)
         assert m_full.exit_timing["mean_returns"][1] == pytest.approx(-0.10, abs=1e-12)
-        assert m_full.exit_timing["win_rates"] == [1.0, 0.0]
+        assert m_full.exit_timing["win_rates"][:2] == [1.0, 0.0]
         assert m_full.round_trips.height == 1
         assert m_full.round_trips["holding_steps"].to_list() == [2]
         assert m_full.symbol_attribution[0]["symbol"] == "sh.600000"
         assert m_full.total_realized_pnl + m_full.unrealized_pnl == pytest.approx(
             m_full.final_equity - m_full.initial_cash, abs=1e-6
         )
-
-        # 关闭所有可选扩展项（P1-5: 关闭分期表时 monthly_win_rate 为 NaN -> JSON null / Markdown N/A）
-        m_off = bt_run.analyze(
-            config=cqe.MetricsConfig(
-                enable_mfe=False,
-                enable_exit_timing=False,
-                enable_symbol_attribution=False,
-                enable_period_tables=False,
-            ),
-        )
-        assert m_off.avg_trade_efficiency is None
-        assert m_off.exit_timing is None
-        assert m_off.symbol_attribution == []
-        assert m_off.yearly_returns == [] and m_off.monthly_returns == []
-        assert np.isnan(m_off.monthly_win_rate)
-        assert m_off.to_dict()["monthly_win_rate"] is None
 
         # P1-1: close 模式下 step 0 收盘买入，step 0 盘中高点 high=30 发生在入场之前，绝不能污染 MFE
         high_c = np.full((n_steps, 1), 10.0)
@@ -622,10 +613,7 @@ class TestV21MetricsConfigAndBundles:
                 initial_cash=10_000.0,
                 matching_mode="close",
                 commission_rate=0.0,
-                min_commission=0.0,
-                stamp_duty_rate=0.0,
                 slippage=0.0,
-                lot_size=1,
                 enable_t1=False,
             ),
         )
@@ -640,34 +628,32 @@ class TestV21MetricsConfigAndBundles:
         bt = bt_run.result
         m = bt_run.metrics
 
-        # JSON 顶层信封校验
+        # JSON 统一 4 段顶层信封校验 (metadata / metrics / tables / warnings)
         j_str = bt_run.to_json()
         env = json.loads(j_str)
-        assert env["schema_version"] == "2.0"
-        assert env["report_type"] == "backtest"
-        assert "created_at_utc" in env
-        assert env["summary"]["n_closed_trades"] == m.n_closed_trades
-        assert "top_drawdowns" in env["summary"]
-        assert "execution_stats" in env["summary"]
+        assert set(env.keys()) == {"metadata", "metrics", "tables", "warnings"}
+        assert env["metadata"]["version"] == {"schema": "1.0", "engine": cqe.__version__}
+        assert env["metadata"]["type"] == "backtest"
+        assert "created_at" in env["metadata"]
+        assert env["metadata"]["n_steps"] == 80
+        assert env["metrics"]["trades"]["closed"] == m.n_closed_trades
+        assert "drawdowns" in env["tables"]
+        assert "execution" in env["metrics"]
+        assert isinstance(env["tables"]["monthly"], dict)
+        for year_vals in env["tables"]["monthly"].values():
+            assert len(year_vals) == 12
 
-        # compact + dark 主题切换校验
-        cfg_compact = cqe.ReportConfig.compact(theme="dark")
-        html_dark = bt_run.to_html(config=cfg_compact)
+        # dark 主题全量渲染校验
+        cfg_dark = cqe.ReportConfig(theme="dark")
+        html_dark = bt_run.to_html(config=cfg_dark)
         assert 'class="theme-dark"' in html_dark
-        assert "月度收益热力图" not in html_dark
-        assert "仓位利用率变化" not in html_dark
-        assert "交易配对统计 (FIFO)" not in html_dark
+        assert "月度收益热力图" in html_dark
+        assert "交易配对统计 (FIFO)" in html_dark
 
-        md_minimal = bt_run.to_markdown(
-            config=cqe.ReportConfig(
-                overview=False,
-                bt_curves=False,
-                bt_periods=False,
-            ),
-        )
-        assert "### 核心绩效" not in md_minimal
-        assert "### 基准归因" not in md_minimal
-        assert "### 分年绩效" not in md_minimal
+        md_full = bt_run.to_markdown(config=cfg_dark)
+        assert "### 核心绩效" in md_full
+        assert "### 基准归因" in md_full
+        assert "### 分年绩效" in md_full
 
         # Bundle 导出（JSON + Parquet 明细格式 + positions 持仓表 + raw_factor Parquet）
         bt_bundle = bt_run.export(tmp_path / "bt_json", data_format="json")
@@ -677,7 +663,13 @@ class TestV21MetricsConfigAndBundles:
         assert "positions" in bt_bundle and pl.read_json(bt_bundle["positions"]).height == bt.positions.height
 
         bt_pq = bt_run.export(tmp_path / "bt_pq", data_format="parquet")
-        assert pl.read_parquet(bt_pq["equity"]).height == 80
+        eq_pq = pl.read_parquet(bt_pq["equity"])
+        assert eq_pq.height == 80
+        assert {"cum_fees", "gross_nav"}.issubset(eq_pq.columns)
+        assert "adj_factor" in pl.read_parquet(bt_pq["trades"]).columns
+        assert {"mae", "mfe", "mfe_efficiency"}.issubset(
+            pl.read_parquet(bt_pq["round_trips"]).columns
+        )
         assert pl.read_parquet(bt_pq["positions"]).columns == [
             "step",
             "timestamp",
@@ -696,8 +688,19 @@ class TestV21MetricsConfigAndBundles:
         )
         assert set(fac_bundle.keys()) == {"markdown", "json", "html", "series", "raw_factor"}
         fac_env = json.loads(fac_bundle["json"].read_text(encoding="utf-8"))
-        assert fac_env["report_type"] == "factor"
-        assert json.loads(fac_run.to_json())["report_type"] == "factor"
+        assert set(fac_env.keys()) == {"metadata", "metrics", "tables", "warnings"}
+        assert fac_env["metadata"]["type"] == "factor"
+        assert fac_env["metadata"]["version"]["schema"] == "1.0"
+        assert fac_env["metadata"]["start"] is not None
+        assert fac_env["tables"]["horizons"]["1"]["mono"] is None
+        assert isinstance(fac_env["tables"]["horizons"]["1"]["n_obs"], int)
+        assert json.loads(fac_run.to_json())["metadata"]["type"] == "factor"
+        # 默认自动保存 raw_factor，显式 save_raw=False 可关闭
+        fac_auto = fac_run.export(tmp_path / "fac_auto", data_format="parquet")
+        assert "raw_factor" in fac_auto
+        assert "raw_factor" not in fac_run.export(
+            tmp_path / "fac_no_raw", data_format="parquet", save_raw=False
+        )
         series_pq = pl.read_parquet(fac_bundle["series"])
         assert series_pq.height == 80 and "q1_cum_return" in series_pq.columns
         raw_pq = pl.read_parquet(fac_bundle["raw_factor"])
@@ -718,21 +721,20 @@ class TestV21MetricsConfigAndBundles:
         trig_bundle = trig_run.export(tmp_path / "trig_json", data_format="json")
         assert set(trig_bundle.keys()) == {"markdown", "json", "html", "series", "triggers"}
         trig_env = json.loads(trig_bundle["json"].read_text(encoding="utf-8"))
-        assert trig_env["report_type"] == "trigger"
-        assert json.loads(trig_run.to_json())["report_type"] == "trigger"
+        assert set(trig_env.keys()) == {"metadata", "metrics", "tables", "warnings"}
+        assert trig_env["metadata"]["type"] == "trigger"
+        assert trig_env["metadata"]["version"]["schema"] == "1.0"
+        assert trig_env["metadata"]["start"] is not None
+        assert json.loads(trig_run.to_json())["metadata"]["type"] == "trigger"
         assert pl.read_json(trig_bundle["triggers"]).height == 2
         trig_pq = trig_run.export(tmp_path / "trig_pq", data_format="parquet")
         assert pl.read_parquet(trig_pq["triggers"]).height == 2
-
-        # IS / OOS 样本内外分割对比校验
-        mid_ms = int(bt.dates[bt.dates.size // 2])
-        split_str = ts_to_iso_str(mid_ms, "%Y-%m-%d", tz="UTC")
-        m_iso = bt_run.analyze(config=cqe.MetricsConfig(split_date=split_str))
-        assert m_iso.is_oos_summary is not None
-        assert m_iso.is_oos_summary["in_sample"]["n_steps"] > 0
-        assert m_iso.is_oos_summary["out_of_sample"]["n_steps"] > 0
-        assert "样本内外对比" in bt_run.to_markdown()
-        assert "样本内外对比" in bt_run.to_html()
+        trig_s_pq = pl.read_parquet(trig_pq["series"])
+        assert {"long_count", "short_count"}.issubset(trig_s_pq.columns)
+        assert int(trig_s_pq["long_count"].sum()) == 1
+        assert int(trig_s_pq["short_count"].sum()) == 1
+        # 动态标题：小股票池 (N=4 <= 2*10) 显示“全部 N 只”而非硬编码 Top/Bottom 10
+        assert "全部 " in md_full and "Top/Bottom 10" not in md_full
 
         with pytest.raises(ValueError, match="data_format"):
             bt_run.export(tmp_path / "bad", data_format="xlsx")  # type: ignore[arg-type]
@@ -769,31 +771,21 @@ class TestV21MetricsConfigAndBundles:
         assert "Backtest Report" in bt_t0.to_markdown()
         assert "<html" in bt_t0.to_html()
 
-        # factor / trigger 的主节点关闭联动与 dark 主题
-        rc_off = cqe.ReportConfig(
-            theme="dark",
-            overview=False,
-            factor_ic=False,
-            factor_quantiles=False,
-            factor_quality=False,
-            trigger_event=False,
-            trigger_quality=False,
-            trigger_periods=False,
-        )
-        md_fac_off = fac_run.to_markdown(config=rc_off)
-        assert "### IC / RankIC 与多空统计" not in md_fac_off
-        assert "### Top 分组纯多头超额" not in md_fac_off
-        html_fac_off = fac_run.to_html(config=rc_off)
-        assert 'class="theme-dark"' in html_fac_off
-        assert "多周期 IC / RankIC 与多空总表" not in html_fac_off
-        assert "分层单期均值收益" not in html_fac_off
+        # factor / trigger 的 dark 主题全量渲染
+        rc_dark = cqe.ReportConfig(theme="dark")
+        md_fac_dark = fac_run.to_markdown(config=rc_dark)
+        assert "### IC / RankIC 与多空统计" in md_fac_dark
+        assert "### Top 分组纯多头超额" in md_fac_dark
+        html_fac_dark = fac_run.to_html(config=rc_dark)
+        assert 'class="theme-dark"' in html_fac_dark
+        assert "多周期 IC / RankIC 与多空总表" in html_fac_dark
 
-        md_trig_off = trig_run.to_markdown(config=rc_off)
-        assert "### 离散事件多期统计" not in md_trig_off
-        html_trig_off = trig_run.to_html(config=rc_off)
-        assert 'class="theme-dark"' in html_trig_off
-        assert "离散事件远期收益与 MAE/MFE" not in html_trig_off
-        assert "触发频率时序分布" not in html_trig_off
+        md_trig_dark = trig_run.to_markdown(config=rc_dark)
+        assert "### 离散事件多期统计" in md_trig_dark
+        html_trig_dark = trig_run.to_html(config=rc_dark)
+        assert 'class="theme-dark"' in html_trig_dark
+        assert "离散事件远期收益与 MAE/MFE" in html_trig_dark
+        assert "触发频率时序分布" in html_trig_dark
 
         # factor to_markdown 告警段渲染与 np.integer quantiles 兼容
         fac_warn = cqe.factor.run(
@@ -811,33 +803,11 @@ class TestV21MetricsConfigAndBundles:
         assert '<textarea id="cq-md-summary" hidden>' in html_md_check
         assert "mdEl.value" in html_md_check
 
-        # P1-3: Asia/Shanghai 时区 IS/OOS 切分零偏移 + 跨界首日连乘守恒
+        # P1-4: close 模式首步即回撤时 top_drawdowns[0].depth 严格等于 max_drawdown
         sh_dates = np.array(
             [parse_date_to_ms(f"2024-01-{d:02d}T00:00:00+08:00") for d in range(1, 11)],
             dtype=np.int64,
         )
-        sh_eq = np.array([100.0, 105.0, 110.0, 108.0, 115.0, 125.0, 120.0, 130.0, 135.0, 140.0])
-        res_sh = cqe.BacktestResult(
-            dates=sh_dates,
-            symbols=("A",),
-            equity_curve=sh_eq,
-            cash_curve=sh_eq,
-            turnover=np.zeros(10),
-            total_fees=0.0,
-            initial_cash=100.0,
-            matching_mode="open",
-            config={"freq": "1d", "tz": "Asia/Shanghai"},
-        )
-        m_sh = analyze_backtest(res_sh, config=cqe.MetricsConfig(split_date="2024-01-06"))
-        assert m_sh.is_oos_summary is not None
-        assert m_sh.is_oos_summary["in_sample"]["end_date"] == "2024-01-05"
-        assert m_sh.is_oos_summary["out_of_sample"]["start_date"] == "2024-01-06"
-        comp_ret = (1.0 + m_sh.is_oos_summary["in_sample"]["total_return"]) * (
-            1.0 + m_sh.is_oos_summary["out_of_sample"]["total_return"]
-        ) - 1.0
-        assert comp_ret == pytest.approx(sh_eq[-1] / sh_eq[0] - 1.0, abs=1e-12)
-
-        # P1-4: close 模式首步即回撤时 top_drawdowns[0].depth 严格等于 max_drawdown
         res_close_dd = cqe.BacktestResult(
             dates=sh_dates[:3],
             symbols=("A",),
@@ -930,6 +900,24 @@ class TestV21MetricsConfigAndBundles:
         assert "<svg" in svg_bar_chart(["a", "b"], [0.0, 0.0], horizontal=False)
         assert "empty-chart" in svg_histogram(np.array([np.nan]))
         assert "<svg" in svg_histogram(np.array([0.01, 0.01, 0.01]))
+        # 密集自适应分桶、统一单行图例 (y="12")、零轴线与 ±1σ 背景带
+        rng_h = np.random.default_rng(3)
+        samples_h = rng_h.normal(0.01, 0.05, size=350)
+        hist_sig = svg_histogram(samples_h, x_pct=True, digits=1, show_sigma=True)
+        assert 'class="sigma-band"' in hist_sig
+        assert 'class="hist-zero-line"' in hist_sig
+        assert "±1σ (" in hist_sig and "&gt;3σ:" in hist_sig
+        assert 'y="12" font-size="10.5" fill="var(--text)" font-weight="500">均值 ' in hist_sig
+        assert 'y="12" font-size="10.5" fill="var(--text)" font-weight="500">中位 ' in hist_sig
+        # 自动分桶应显著密于旧上限 20
+        assert hist_sig.count('fill-opacity="0.82"') > 25
+        # show_sigma=False（如持仓步数）不得渲染 ±1σ；显式 bins 参数生效
+        hist_hold = svg_histogram(
+            np.array([5.0, 5.0, 10.0, 15.0, 20.0, 25.0]), x_pct=False, zero_split_color=False
+        )
+        assert "sigma-band" not in hist_hold and "hist-zero-line" not in hist_hold
+        hist_fixed = svg_histogram(samples_h, bins=8)
+        assert hist_fixed.count('fill-opacity="0.82"') <= 8
         assert "empty-chart" in svg_scatter(np.array([np.nan]), np.array([1.0]), np.array([1.0]))
         assert "<svg" in svg_scatter(np.array([0.0]), np.array([0.0]), np.array([0.0]))
         assert "empty-chart" in html_monthly_heatmap([], [])
@@ -945,5 +933,80 @@ class TestV21MetricsConfigAndBundles:
         px = np.linspace(10.0, 11.0, 10).reshape(-1, 1) * np.array([[1.0, 1.2]])
         p = cqe.Panel(dates=dates, symbols=["A", "B"], open=px, high=px, low=px, close=px)
         trig_empty = cqe.trigger.run(np.zeros((10, 2)), p, horizons=(1, 3))
-        html_empty = trig_empty.to_html(config=cqe.ReportConfig.compact())
+        html_empty = trig_empty.to_html(config=cqe.ReportConfig())
         assert "暂无足够事件样本" in html_empty or "<svg" in html_empty or "诊断告警" in html_empty
+
+    def test_round_trip_mae_mfe_cum_fees_and_common_edges(self, tmp_path):
+        from cq.engine.report.common import (
+            _build_x_labels,
+            _date_bounds,
+            _fmt,
+            _format_window_prefix,
+            _to_int_or_none,
+            _write_dataframe,
+            resolve_report_config,
+        )
+
+        # 确定性价格路径验证 round_trip mae / mfe / mfe_efficiency / cum_fees / gross_nav
+        # open 模式：step=1 开盘买入 @10，持仓窗口 [1, 3) high=12/low=9，step=3 开盘卖出 @11
+        dates = np.arange(5, dtype=np.int64) * DAY_MS + 1_704_067_200_000
+        open_ = np.array([[10.0], [10.0], [10.5], [11.0], [11.0]])
+        high = np.array([[10.0], [12.0], [11.5], [13.0], [11.0]])
+        low = np.array([[10.0], [9.0], [9.5], [8.0], [11.0]])
+        close = np.array([[10.0], [10.5], [11.0], [11.0], [11.0]])
+        p = cqe.Panel(dates=dates, symbols=["A"], open=open_, high=high, low=low, close=close)
+        w = np.array([[1.0], [np.nan], [0.0], [np.nan], [np.nan]])
+        bt = cqe.backtest.weights(
+            w,
+            p,
+            config=cqe.BacktestConfig(initial_cash=100_000.0, commission_rate=0.001, slippage=0.0),
+        )
+        m = bt.metrics
+        rt = m.round_trips
+        assert rt.height == 1
+        # 买入含费均价 ep=10.0、卖出 xp=11.0；窗口 [1,3) 最高 12.0、最低 9.0
+        assert rt["mae"][0] == pytest.approx((9.0 - 10.0) / 10.0)
+        assert rt["mfe"][0] == pytest.approx((12.0 - 10.0) / 10.0)
+        assert rt["mfe_efficiency"][0] == pytest.approx((11.0 - 10.0) / (12.0 - 10.0))
+        eq_df = bt.result.equity_frame
+        expected_total_fee = float(bt.result.trade_fees.sum())
+        assert eq_df["cum_fees"][0] == pytest.approx(0.0)
+        assert eq_df["cum_fees"][-1] == pytest.approx(expected_total_fee)
+        assert eq_df["gross_nav"][-1] == pytest.approx(
+            (bt.result.equity_curve[-1] + expected_total_fee) / 100_000.0
+        )
+
+        # 零费用时 HTML 不渲染累计手续费曲线
+        bt_zero_fee = cqe.backtest.weights(
+            w, p, config=cqe.BacktestConfig(initial_cash=100_000.0, commission_rate=0.0)
+        )
+        assert "累计手续费曲线" not in bt_zero_fee.to_html()
+
+        # 标的数 > top_n_symbols * 2：验证 Top/Bottom 截断分支
+        p4 = _make_panel(n_steps=40, n_symbols=4, seed=7)
+        s4 = np.full(p4.shape, np.nan)
+        s4[3:] = p4.adj_close[3:] / p4.adj_close[:-3] - 1.0
+        bt4 = cqe.backtest.weights(
+            cqe.backtest.top_k_weights(s4, k=2, rebalance_every=2),
+            p4,
+            config=cqe.BacktestConfig(initial_cash=200_000.0),
+        )
+        cfg_t1 = cqe.ReportConfig(top_n_symbols=1)
+        assert "Top/Bottom 1" in bt4.to_markdown(config=cfg_t1)
+        assert "Top/Bottom 1" in bt4.to_html(config=cfg_t1)
+        # 紧凑单行 JSON (indent=0)
+        compact_js = bt4.to_json(indent=0)
+        assert "\n" not in compact_js
+        assert json.loads(compact_js)["metadata"]["type"] == "backtest"
+
+        # report/common.py 边界分支
+        assert _fmt(None) == "N/A"
+        assert _to_int_or_none(True) is None
+        assert _to_int_or_none(float("nan")) is None
+        assert _date_bounds(np.empty(0, dtype=np.int64), "UTC") == (None, None)
+        assert _format_window_prefix(np.empty(0, dtype=np.int64), "UTC") == ""
+        assert _build_x_labels(np.empty(0, dtype=np.int64), 3, "UTC") == ["0", "1", "2"]
+        with pytest.raises(TypeError, match="ReportConfig"):
+            resolve_report_config("bad")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="data_format"):
+            _write_dataframe(pl.DataFrame({"a": [1]}), tmp_path / "x.bad", "xml")  # type: ignore[arg-type]

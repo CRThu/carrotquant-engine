@@ -79,21 +79,22 @@ sig = generate_signal(breakout_with_cooldown, panel, default_value=0.0)
 
 ## 3. 连续因子路线 (`cqe.factor.run` -> `FactorRun`)
 
-适用于横截面连续打分矩阵（如动量、均线偏离度、估值、三档打分等）：
+适用于横截面连续打分矩阵或向量化函数 `fn(panel) -> (T, N)`（传入函数时默认执行 `check_lookahead` 防未来自检，亦可用 `check_lookahead=False` 跳过；`cqe.trigger.run` 对称支持相同契约；循环状态机回调请先经 `cqe.generate_signal(step_fn, panel)` 生成矩阵再传入）：
 
 ```python
 import cq.engine as cqe
 
 fac = cqe.factor.run(
-    score,
+    score,                       # np.ndarray 或向量化函数 fn(panel)
     panel,
     horizons=(1, 5, 10, 20),     # 远期持有周期（自动去重升序，最小周期为主周期）
     quantiles=5,                 # 横截面分组数（>= 2）
     entry="open",                # 默认 "open"（t 步因子 t+1 开盘入场），可选 "close"
     respect_tradable=True,       # 默认过滤入场日不可买标的
     freq="1d",                   # 显式周期标识（用于多空/超额夏普年化换算）
-    annualization_factor=None,   # 可选显式年化因子（传入时覆盖 freq 映射）
     tz="UTC",                    # IANA 时区（明细 datetime 列格式化）
+    check_lookahead=True,        # 仅传入函数时生效，默认自动执行截断校验
+    sample_steps=5,              # 防未来抽样截断检查次数
 )
 
 print(fac.to_markdown(title="Momentum"))  # 可配置 Markdown 摘要

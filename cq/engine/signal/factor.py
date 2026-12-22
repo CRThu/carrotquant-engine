@@ -341,7 +341,6 @@ def analyze_factor(
     entry: Literal["open", "close"] = "open",
     respect_tradable: bool = True,
     freq: str = "1d",
-    annualization_factor: Optional[float] = None,
     tz: str = "UTC",
 ) -> FactorResult:
     """
@@ -355,7 +354,6 @@ def analyze_factor(
         entry: 入场时机，默认 "open"（t 步因子在 t+1 开盘入场，严防未来函数）；可选 "close"。
         respect_tradable: 默认 True，自动剔除入场时刻不可买入的标的（停牌/一字涨停）。
         freq: 数据频率标识（默认 "1d"，用于多空/超额夏普年化换算）。
-        annualization_factor: 可选显式年化换算基数（传入时覆盖 freq 映射）。
         tz: IANA 时区名称（默认 "UTC"），用于明细表 `datetime` 格式化。
     """
     sig = _validate_signal_matrix(factor, panel, "factor")
@@ -363,7 +361,7 @@ def analyze_factor(
     if isinstance(quantiles, bool) or not isinstance(quantiles, (int, np.integer)) or int(quantiles) < 2:
         raise ValueError(f"quantiles 必须为 >= 2 的整数，实际为: {quantiles}")
     quantiles = int(quantiles)
-    ann_factor = resolve_annualization_factor(freq, annualization_factor)
+    ann_factor = resolve_annualization_factor(freq)
 
     n_steps, n_symbols = panel.shape
 

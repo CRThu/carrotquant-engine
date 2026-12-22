@@ -7,12 +7,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import polars as pl
 
-from cq.engine.config import MetricsConfig
-from cq.engine.result import BacktestResult
+from cq.engine.config import ReportConfig
+from cq.engine.result import BacktestResult, compute_exposure_curve
 from cq.engine.metrics.attribution import (
     _compute_benchmark_attribution,
     _compute_exit_timing,
-    _compute_is_oos_summary,
     _compute_max_underwater_steps,
     _compute_mfe_efficiency,
     _compute_period_tables,
@@ -22,7 +21,7 @@ from cq.engine.metrics.attribution import (
     compute_drawdown_series,
 )
 from cq.engine.metrics.fifo import fifo_trade_stats_jit
-from cq.engine.panel_ops import sanitize_json_value
+from cq.engine.panel_ops import _readonly_array_view, sanitize_json_value
 from cq.engine.time_utils import (
     resolve_annualization_factor,
     ts_array_to_iso_series,
@@ -101,7 +100,6 @@ class PerformanceMetrics:
     yearly_returns: List[Dict[str, Any]] = field(default_factory=list)
     monthly_returns: List[Dict[str, Any]] = field(default_factory=list)
     top_drawdowns: List[Dict[str, Any]] = field(default_factory=list)
-    is_oos_summary: Optional[Dict[str, Any]] = None
     execution_stats: Dict[str, int] = field(default_factory=dict)
     avg_holding_count: float = 0.0
     avg_top5_weight: float = 0.0
@@ -137,14 +135,21 @@ class PerformanceMetrics:
     _rt_ret: np.ndarray = field(
         default_factory=lambda: np.empty(0, dtype=np.float64), repr=False
     )
+    _rt_mae: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64), repr=False
+    )
+    _rt_mfe: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64), repr=False
+    )
+    _rt_mfe_eff: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64), repr=False
+    )
     _round_trips_df: Optional[pl.DataFrame] = field(default=None, init=False, repr=False)
 
     @property
     def round_trip_returns(self) -> np.ndarray:
         """每笔平仓回合的收益率 1D 数组（只读视图，供可视化与分析层零私域访问）"""
-        view = self._rt_ret.view()
-        view.flags.writeable = False
-        return view
+        return _readonly_array_view(self._rt_ret)
 
     @property
     def round_trip_holding_steps(self) -> np.ndarray:
@@ -152,6 +157,16 @@ class PerformanceMetrics:
         if self._rt_exit_step.size == 0:
             return np.empty(0, dtype=np.float64)
         return np.maximum(self._rt_exit_step - self._rt_entry_step, 0).astype(np.float64)
+
+    @property
+    def round_trip_mae(self) -> np.ndarray:
+        """每笔平仓回合的最大不利偏移 (MAE) 1D 只读视图"""
+        return _readonly_array_view(self._rt_mae)
+
+    @property
+    def round_trip_mfe(self) -> np.ndarray:
+        """每笔平仓回合的最大有利偏移 (MFE) 1D 只读视图"""
+        return _readonly_array_view(self._rt_mfe)
 
     @property
     def round_trips(self) -> pl.DataFrame:
@@ -174,6 +189,9 @@ class PerformanceMetrics:
                         "fee": pl.Float64,
                         "pnl": pl.Float64,
                         "return_pct": pl.Float64,
+                        "mae": pl.Float64,
+                        "mfe": pl.Float64,
+                        "mfe_efficiency": pl.Float64,
                     }
                 )
             else:
@@ -181,6 +199,18 @@ class PerformanceMetrics:
                 entry_ts = self._dates[self._rt_entry_step]
                 exit_ts = self._dates[self._rt_exit_step]
                 holding = np.maximum(self._rt_exit_step - self._rt_entry_step, 0)
+                n_rt = int(self._rt_sym.size)
+                mae_col = (
+                    self._rt_mae if self._rt_mae.size == n_rt else np.full(n_rt, np.nan, dtype=np.float64)
+                )
+                mfe_col = (
+                    self._rt_mfe if self._rt_mfe.size == n_rt else np.full(n_rt, np.nan, dtype=np.float64)
+                )
+                eff_col = (
+                    self._rt_mfe_eff
+                    if self._rt_mfe_eff.size == n_rt
+                    else np.full(n_rt, np.nan, dtype=np.float64)
+                )
                 self._round_trips_df = pl.DataFrame(
                     {
                         "symbol": sym_arr[self._rt_sym].tolist(),
@@ -201,6 +231,9 @@ class PerformanceMetrics:
                         "fee": self._rt_fee,
                         "pnl": self._rt_pnl,
                         "return_pct": self._rt_ret,
+                        "mae": mae_col,
+                        "mfe": mfe_col,
+                        "mfe_efficiency": eff_col,
                     }
                 )
         return self._round_trips_df
@@ -218,23 +251,26 @@ class PerformanceMetrics:
 
 def _resolve_metrics_params(
     result: BacktestResult,
-    config: Optional[MetricsConfig],
+    config: Optional[ReportConfig],
+    risk_free_rate: Optional[float],
     benchmark: Optional[np.ndarray],
-) -> Tuple[MetricsConfig, float, str, float, str, Optional[np.ndarray]]:
-    """统一校验并解析 analyze_backtest 参数（MetricsConfig > BacktestResult.config）"""
+) -> Tuple[float, str, float, str, Optional[np.ndarray]]:
+    """统一校验并解析 analyze_backtest 参数（freq / tz 严格以 BacktestResult.config 为 SSOT）"""
     if not isinstance(result, BacktestResult):
         raise TypeError(f"result 必须为 BacktestResult 实例，实际为 {type(result).__name__}。")
-    if config is None:
-        cfg = MetricsConfig()
-    elif isinstance(config, MetricsConfig):
-        cfg = config
-    else:
-        raise TypeError(f"config 必须为 MetricsConfig 实例，实际为 {type(config).__name__}。")
+    if config is not None and not isinstance(config, ReportConfig):
+        raise TypeError(f"config 必须为 ReportConfig 实例或 None，实际为 {type(config).__name__}。")
 
-    eff_rf = float(cfg.risk_free_rate)
-    resolved_freq = cfg.freq if cfg.freq is not None else str(result.config.get("freq") or "1d")
-    ann_factor = resolve_annualization_factor(resolved_freq, cfg.annualization_factor)
-    resolved_tz = cfg.tz if cfg.tz is not None else str(result.config.get("tz") or "UTC")
+    eff_rf = (
+        float(risk_free_rate)
+        if risk_free_rate is not None
+        else (float(config.risk_free_rate) if config is not None else 0.0)
+    )
+    if not np.isfinite(eff_rf):
+        raise ValueError(f"risk_free_rate 必须为有限数值，实际为 {eff_rf!r}。")
+    resolved_freq = str(result.config.get("freq") or "1d")
+    ann_factor = resolve_annualization_factor(resolved_freq)
+    resolved_tz = str(result.config.get("tz") or "UTC")
     validate_tz(resolved_tz)
 
     n_steps = int(result.equity_curve.size)
@@ -245,7 +281,7 @@ def _resolve_metrics_params(
             raise ValueError(
                 f"benchmark 必须为长度 {n_steps} 的 1D 数组，实际形状: {bench_arr.shape}。"
             )
-    return cfg, eff_rf, resolved_freq, ann_factor, resolved_tz, bench_arr
+    return eff_rf, resolved_freq, ann_factor, resolved_tz, bench_arr
 
 
 def _compute_return_and_risk(
@@ -470,16 +506,17 @@ def _build_backtest_warnings(
 def analyze_backtest(
     result: BacktestResult,
     *,
-    config: Optional[MetricsConfig] = None,
+    config: Optional[ReportConfig] = None,
+    risk_free_rate: Optional[float] = None,
     benchmark: Optional[np.ndarray] = None,
 ) -> PerformanceMetrics:
     """
     计算回测全套绩效指标、FIFO 回合统计、MFE/Exit Timing、标的归因、基准归因与分年分月收益表。
 
-    未传 `config` 时采用 `MetricsConfig()` 默认全开，`freq` / `tz` 自动继承 `result.config`。
+    `freq` / `tz` 严格继承 `result.config`；`risk_free_rate` 优先取显式参数，否则取 `config.risk_free_rate`。
     """
-    cfg, eff_rf, resolved_freq, ann_factor, resolved_tz, bench_arr = _resolve_metrics_params(
-        result, config, benchmark
+    eff_rf, resolved_freq, ann_factor, resolved_tz, bench_arr = _resolve_metrics_params(
+        result, config, risk_free_rate, benchmark
     )
 
     dates = result.dates
@@ -503,8 +540,7 @@ def analyze_backtest(
     )
 
     if n_steps > 0:
-        safe_eq = np.where(equity > 0.0, equity, 1.0)
-        exp_arr = np.where(equity > 0.0, np.clip(1.0 - cash / safe_eq, 0.0, 1.0), 0.0)
+        exp_arr = compute_exposure_curve(equity, cash)
         avg_exposure, max_exposure = float(np.mean(exp_arr)), float(np.max(exp_arr))
     else:
         avg_exposure = max_exposure = 0.0
@@ -513,9 +549,9 @@ def analyze_backtest(
     ts_stats = _compute_fifo_and_trade_stats(result)
     n_closed = ts_stats["n_closed"]
 
-    adj_high, adj_close = result.adj_price_refs()
-    avg_eff, med_eff = (
-        _compute_mfe_efficiency(
+    adj_high, adj_low, adj_close = result.adj_price_refs()
+    if adj_high is not None and n_closed > 0:
+        avg_eff, med_eff, rt_mae, rt_mfe, rt_mfe_eff = _compute_mfe_efficiency(
             adj_high,
             ts_stats["rt_sym"],
             ts_stats["rt_entry_step"],
@@ -523,26 +559,29 @@ def analyze_backtest(
             ts_stats["rt_entry_price"],
             ts_stats["rt_exit_price"],
             matching_mode=result.matching_mode,
+            adj_low=adj_low,
         )
-        if (cfg.enable_mfe and adj_high is not None and n_closed > 0)
-        else (None, None)
-    )
+    else:
+        avg_eff = med_eff = None
+        rt_mae = np.full(n_closed, np.nan, dtype=np.float64)
+        rt_mfe = np.full(n_closed, np.nan, dtype=np.float64)
+        rt_mfe_eff = np.full(n_closed, np.nan, dtype=np.float64)
     exit_timing = (
         _compute_exit_timing(
             adj_close,
             ts_stats["rt_sym"],
             ts_stats["rt_exit_step"],
             ts_stats["rt_exit_price"],
-            int(cfg.exit_timing_steps),
+            10,
         )
-        if (cfg.enable_exit_timing and adj_close is not None and n_closed > 0)
+        if (adj_close is not None and n_closed > 0)
         else None
     )
     symbol_attribution = (
         _compute_symbol_attribution(
             result.symbols, ts_stats["rt_sym"], ts_stats["rt_pnl"], ts_stats["rt_fee"]
         )
-        if (cfg.enable_symbol_attribution and n_closed > 0)
+        if n_closed > 0
         else []
     )
     bench_metrics = (
@@ -552,23 +591,13 @@ def analyze_backtest(
         if bench_arr is not None
         else None
     )
-    if cfg.enable_period_tables:
-        yearly_returns, monthly_returns = _compute_period_tables(
-            dates, equity, float(result.initial_cash), ann_factor, eff_rf, resolved_tz
-        )
-        monthly_win_rate = (
-            float(np.mean([r["return"] > 0.0 for r in monthly_returns])) if monthly_returns else 0.0
-        )
-    else:
-        yearly_returns, monthly_returns = [], []
-        monthly_win_rate = float("nan")
-
-    eff_split_date = cfg.split_date
-    is_oos_summary = (
-        _compute_is_oos_summary(dates, equity, eff_split_date, ann_factor, eff_rf, resolved_tz)
-        if eff_split_date is not None
-        else None
+    yearly_returns, monthly_returns = _compute_period_tables(
+        dates, equity, float(result.initial_cash), ann_factor, eff_rf, resolved_tz
     )
+    monthly_win_rate = (
+        float(np.mean([r["return"] > 0.0 for r in monthly_returns])) if monthly_returns else 0.0
+    )
+
     warnings_list = _build_backtest_warnings(
         n_trades=result.n_trades,
         n_steps=n_steps,
@@ -582,12 +611,10 @@ def analyze_backtest(
 
     merged_config: Dict[str, Any] = {
         **result.config,
-        **cfg.to_dict(),
         "risk_free_rate": eff_rf,
         "freq": resolved_freq,
         "annualization_factor": ann_factor,
         "tz": resolved_tz,
-        "split_date": eff_split_date,
     }
 
     return PerformanceMetrics(
@@ -653,7 +680,6 @@ def analyze_backtest(
         yearly_returns=yearly_returns,
         monthly_returns=monthly_returns,
         top_drawdowns=_compute_top_drawdowns(dates, rr["dd_series"], resolved_tz, top_k=5),
-        is_oos_summary=is_oos_summary,
         execution_stats=dict(result.execution_stats) if result.execution_stats else {},
         avg_holding_count=(
             float(np.mean(result.holding_counts))
@@ -679,4 +705,7 @@ def analyze_backtest(
         _rt_fee=ts_stats["rt_fee"],
         _rt_pnl=ts_stats["rt_pnl"],
         _rt_ret=ts_stats["rt_ret"],
+        _rt_mae=rt_mae,
+        _rt_mfe=rt_mfe,
+        _rt_mfe_eff=rt_mfe_eff,
     )

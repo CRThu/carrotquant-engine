@@ -13,6 +13,27 @@ import polars as pl
 from cq.engine.time_utils import ts_array_to_iso_series
 
 
+def compute_exposure_curve(equity: np.ndarray, cash: np.ndarray) -> np.ndarray:
+    """计算逐 Bar 资金仓位占比（clip 至 [0, 1]，非正净值处为 0.0，全仓 DRY SSOT）"""
+    if equity.size == 0:
+        return np.empty(0, dtype=np.float64)
+    safe_eq = np.where(equity > 0.0, equity, 1.0)
+    return np.where(equity > 0.0, np.clip(1.0 - cash / safe_eq, 0.0, 1.0), 0.0)
+
+
+def compute_cum_fees(
+    n_steps: int,
+    trade_steps: np.ndarray,
+    trade_fees: np.ndarray,
+) -> np.ndarray:
+    """按步汇总并累加逐笔交易手续费（全仓 DRY SSOT）"""
+    bar_fees = np.zeros(n_steps, dtype=np.float64)
+    if n_steps > 0 and trade_steps.size > 0:
+        valid_t = (trade_steps >= 0) & (trade_steps < n_steps)
+        np.add.at(bar_fees, trade_steps[valid_t], trade_fees[valid_t])
+    return np.cumsum(bar_fees)
+
+
 def _readonly_view(arr: np.ndarray) -> np.ndarray:
     view = arr.view()
     view.flags.writeable = False
@@ -53,8 +74,9 @@ class BacktestResult:
     _trade_adj_factor: np.ndarray = field(
         default_factory=lambda: np.empty(0, dtype=np.float64), repr=False
     )
-    # 零拷贝只读后复权与原始前向填充行情引用（供 MFE/ExitTiming 与 .positions 市值计算）
+    # 零拷贝只读后复权与原始前向填充行情引用（供 MFE/MAE/ExitTiming 与 .positions 市值计算）
     _adj_high: Optional[np.ndarray] = field(default=None, repr=False)
+    _adj_low: Optional[np.ndarray] = field(default=None, repr=False)
     _adj_close: Optional[np.ndarray] = field(default=None, repr=False)
     _ffill_close: Optional[np.ndarray] = field(default=None, repr=False)
     _trades_df: Optional[pl.DataFrame] = field(default=None, init=False, repr=False)
@@ -95,9 +117,11 @@ class BacktestResult:
             _readonly_view(self._trade_adj_factor),
         )
 
-    def adj_price_refs(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """返回后复权最高价与收盘价矩阵只读引用 (adj_high, adj_close)，供 MFE/ExitTiming 使用"""
-        return self._adj_high, self._adj_close
+    def adj_price_refs(
+        self,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+        """返回后复权高/低/收盘价矩阵只读引用 (adj_high, adj_low, adj_close)，供 MAE/MFE/ExitTiming 使用"""
+        return self._adj_high, self._adj_low, self._adj_close
 
     @property
     def trades(self) -> pl.DataFrame:
@@ -116,11 +140,18 @@ class BacktestResult:
                         "price": pl.Float64,
                         "fee": pl.Float64,
                         "value": pl.Float64,
+                        "adj_factor": pl.Float64,
                     }
                 )
             else:
                 sym_arr = np.array(self.symbols, dtype=object)
                 ts = self.dates[self._trade_steps]
+                n_t = int(self._trade_steps.size)
+                adj_col = (
+                    self._trade_adj_factor
+                    if self._trade_adj_factor.size == n_t
+                    else np.ones(n_t, dtype=np.float64)
+                )
                 self._trades_df = pl.DataFrame(
                     {
                         "step": self._trade_steps,
@@ -132,6 +163,7 @@ class BacktestResult:
                         "price": self._trade_price,
                         "fee": self._trade_fee,
                         "value": self._trade_shares * self._trade_price,
+                        "adj_factor": adj_col,
                     }
                 )
         return self._trades_df
@@ -154,14 +186,21 @@ class BacktestResult:
                         "turnover": pl.Float64,
                         "holding_count": pl.Int32,
                         "top5_weight": pl.Float64,
+                        "cum_fees": pl.Float64,
+                        "gross_nav": pl.Float64,
                         "benchmark": pl.Float64,
                     }
                 )
             else:
                 eq = np.asarray(self.equity_curve, dtype=np.float64)
                 cash = np.asarray(self.cash_curve, dtype=np.float64)
-                safe_eq = np.where(eq > 0.0, eq, 1.0)
-                exposure = np.where(eq > 0.0, np.clip(1.0 - cash / safe_eq, 0.0, 1.0), 0.0)
+                exposure = compute_exposure_curve(eq, cash)
+                cum_fees = compute_cum_fees(n, self._trade_steps, self._trade_fee)
+                gross_nav = (
+                    (eq + cum_fees) / float(self.initial_cash)
+                    if self.initial_cash > 0.0
+                    else np.full(n, np.nan, dtype=np.float64)
+                )
                 if self.benchmark is not None and self.benchmark.size == n:
                     bench_col: Any = np.asarray(self.benchmark, dtype=np.float64)
                 else:
@@ -188,6 +227,8 @@ class BacktestResult:
                         "turnover": np.asarray(self.turnover, dtype=np.float64),
                         "holding_count": h_cnt,
                         "top5_weight": t5_w,
+                        "cum_fees": cum_fees,
+                        "gross_nav": gross_nav,
                         "benchmark": bench_col,
                     }
                 )
@@ -196,7 +237,7 @@ class BacktestResult:
     @property
     def positions(self) -> pl.DataFrame:
         """
-        按需构建并缓存每日非零持仓明细长表（仅当 `record_positions=True` 时包含记录）。
+        按需构建并缓存每日非零持仓明细长表。
         列严格对齐 `cq.data` 标准契约：`step, timestamp, datetime, symbol, shares, close, market_value, weight`。
         """
         if self._positions_df is None:

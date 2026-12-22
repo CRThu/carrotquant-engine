@@ -16,6 +16,7 @@ from cq.engine import (
     ReportConfig,
     SignalContext,
     TriggerResult,
+    backtest,
     check_lookahead,
     factor,
     generate_signal,
@@ -438,6 +439,69 @@ class TestAnalyzeFactor:
         assert res_close.rank_autocorr == pytest.approx(1.0, abs=1e-12)
         assert res_close.top_quantile_turnover == pytest.approx(0.0, abs=1e-12)
 
+    def test_factor_and_trigger_run_accept_callable_with_lookahead_guard(self):
+        panel = _make_panel(n_steps=25, n_symbols=6, seed=11)
+
+        def mom3(p: Panel) -> np.ndarray:
+            out = np.full(p.shape, np.nan, dtype=np.float64)
+            if p.n_steps > 3:
+                out[3:] = p.adj_close[3:] / p.adj_close[:-3] - 1.0
+            return out
+
+        def leaky_factor(p: Panel) -> np.ndarray:
+            out = np.full(p.shape, np.nan, dtype=np.float64)
+            if p.n_steps > 1:
+                out[:-1] = p.adj_close[1:] / p.adj_close[:-1] - 1.0
+            return out
+
+        def breakout_fn(p: Panel) -> np.ndarray:
+            out = np.zeros(p.shape, dtype=np.float64)
+            if p.n_steps > 2:
+                out[2:] = (p.adj_close[2:] > p.adj_close[1:-1]).astype(np.float64)
+            return out
+
+        # 合法向量化函数：与先算矩阵再传完全等价
+        mat = mom3(panel)
+        r_fn = factor.run(mom3, panel, horizons=(1, 3), quantiles=2, sample_steps=3)
+        r_mat = factor.run(mat, panel, horizons=(1, 3), quantiles=2)
+        assert r_fn.result.to_dict() == r_mat.result.to_dict()
+
+        # 未来泄漏默认拦截；显式 check_lookahead=False 可跳过校验
+        with pytest.raises(LookaheadBiasError):
+            factor.run(leaky_factor, panel, horizons=(1,), quantiles=2)
+        r_skip = factor.run(
+            leaky_factor, panel, horizons=(1,), quantiles=2, check_lookahead=False
+        )
+        assert isinstance(r_skip.result, FactorResult)
+
+        # trigger.run 对称支持向量化函数与防未来校验
+        t_fn = trigger.run(breakout_fn, panel, horizons=(1, 3), sample_steps=3)
+        t_mat = trigger.run(breakout_fn(panel), panel, horizons=(1, 3))
+        assert t_fn.result.to_dict() == t_mat.result.to_dict()
+        with pytest.raises(LookaheadBiasError):
+            trigger.run(lambda p: leaky_factor(p) > 0, panel, horizons=(1,))
+        with pytest.raises(TypeError, match="Panel"):
+            factor.run(mom3, "bad")  # type: ignore[arg-type]
+
+        # backtest.weights 对称支持向量化权重函数与防未来校验
+        def weights_fn(p: Panel) -> np.ndarray:
+            return backtest.top_k_weights(mom3(p), k=2, rebalance_every=5)
+
+        b_fn = backtest.weights(weights_fn, panel, sample_steps=3)
+        b_mat = backtest.weights(weights_fn(panel), panel)
+        np.testing.assert_array_equal(b_fn.result.equity_curve, b_mat.result.equity_curve)
+        with pytest.raises(LookaheadBiasError):
+            backtest.weights(
+                lambda p: backtest.top_k_weights(leaky_factor(p), k=2, rebalance_every=5),
+                panel,
+            )
+        b_skip = backtest.weights(
+            lambda p: backtest.top_k_weights(leaky_factor(p), k=2, rebalance_every=5),
+            panel,
+            check_lookahead=False,
+        )
+        assert b_skip.result.equity_curve.shape == (panel.n_steps,)
+
     def test_respect_tradable_filters_unbuyable_entry(self):
         dates = np.arange(4, dtype=np.int64) * 86_400_000
         symbols = ["a", "b", "c", "d"]
@@ -764,8 +828,6 @@ class TestAnalyzeTriggers:
             trigger.run(ok_sig, panel, entry="mid")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="quantiles"):
             factor.run(ok_sig, panel, quantiles=1)
-        with pytest.raises(ValueError, match="annualization_factor"):
-            factor.run(ok_sig, panel, annualization_factor=0.0)
         with pytest.raises(ValueError, match="horizons 不能为空"):
             factor.run(ok_sig, panel, horizons=())
         with pytest.raises(ValueError, match="正整数"):
@@ -905,14 +967,11 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
         assert res.series_frame.height == 9
         assert "trigger_count" in res.series_frame.columns
 
-        # 离散信号 HTML 含月度收益热力图（关闭开关时不渲染）
+        # 离散信号 HTML 含月度收益热力图与触发频率分布
         html = run.to_html()
         assert "离散信号月度收益热力图" in html
         assert "heatmap" in html
-
-        html_no_hm = run.to_html(config=ReportConfig(trigger_periods=False))
-        assert "离散信号月度收益热力图" not in html_no_hm
-        assert "触发频率时序分布" not in html_no_hm
+        assert "触发频率时序分布" in html
         json.dumps(res.to_dict(), allow_nan=False)
 
     def test_continuous_long_short_step0_drawdown(self):

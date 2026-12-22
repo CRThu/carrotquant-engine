@@ -464,20 +464,45 @@ def svg_bar_chart(
     return "\n".join(parts)
 
 
+def _auto_histogram_bins(fin: np.ndarray, vmin: float, vmax: float) -> int:
+    """
+    自适应计算直方图分桶数（兼顾偏态密度与可读性）：
+    - 低基数离散整数序列直接按唯一值数量分桶，避免人为锯齿空洞；
+    - 连续分布取 Freedman–Diaconis (FD) 与 2*sqrt(n) 较大值，并钳位至 [6, 48]。
+    """
+    n = fin.size
+    if n < 2:
+        return 6
+    if np.all(np.isfinite(fin)) and np.allclose(fin, np.round(fin)):
+        n_uniq = int(np.unique(fin).size)
+        if n_uniq <= 24:
+            return max(n_uniq, 4)
+    sqrt_k = int(np.ceil(np.sqrt(float(n)) * 2.0))
+    q25, q75 = np.percentile(fin, [25.0, 75.0])
+    iqr = float(q75 - q25)
+    fd_k = 0
+    if iqr > 0.0:
+        h = 2.0 * iqr / (float(n) ** (1.0 / 3.0))
+        if h > 0.0:
+            fd_k = int(np.ceil((vmax - vmin) / h))
+    return min(max(max(fd_k, sqrt_k), 6), 48)
+
+
 def svg_histogram(
     values: np.ndarray,
     *,
-    bins: int = 20,
+    bins: Optional[int] = None,
     width: int = 480,
     height: int = 220,
     x_pct: bool = True,
     digits: int = 1,
     zero_split_color: bool = True,
+    show_sigma: bool = False,
     pos_color: str = "#dc2626",
     neg_color: str = "#16a34a",
     neutral_color: str = "#2563eb",
 ) -> str:
-    """渲染内联 SVG 分布直方图（含零轴盈亏双色着色、均值与中位数参考竖线）"""
+    """渲染内联 SVG 分布直方图（统一单行顶部图例、密集自适应分桶、可选 ±1σ 背景带与零轴参考线）"""
     arr = np.asarray(values, dtype=np.float64)
     fin = arr[np.isfinite(arr)]
     if fin.size == 0:
@@ -488,7 +513,11 @@ def svg_histogram(
     if np.isclose(vmin, vmax):
         vmin -= 0.01 if x_pct else 0.5
         vmax += 0.01 if x_pct else 0.5
-    n_bins = min(max(bins, 4), max(int(np.sqrt(fin.size)) + 2, 6))
+    n_bins = (
+        max(int(bins), 4)
+        if bins is not None
+        else _auto_histogram_bins(fin, vmin, vmax)
+    )
     counts, edges = np.histogram(fin, bins=n_bins, range=(vmin, vmax))
     max_cnt = max(int(np.max(counts)), 1)
 
@@ -496,6 +525,11 @@ def svg_histogram(
     pw = width - ml - mr
     ph = height - mt - mb
     span_x = edges[-1] - edges[0]
+
+    mean_v = float(np.mean(fin))
+    med_v = float(np.median(fin))
+    std_v = float(np.std(fin, ddof=1)) if fin.size >= 2 else 0.0
+    use_sigma = bool(show_sigma and np.isfinite(std_v) and std_v > 0.0)
 
     parts: List[str] = [f'<svg viewBox="0 0 {width} {height}" class="chart-svg" role="img">']
     parts.extend(
@@ -514,40 +548,76 @@ def svg_histogram(
         )
     )
 
+    # 可选 ±1σ 波动背景带（仅在收益等连续有符号分布开启，置于柱体下方）
+    if use_sigma:
+        s_lo = max(mean_v - std_v, float(edges[0]))
+        s_hi = min(mean_v + std_v, float(edges[-1]))
+        if s_hi > s_lo:
+            sx0 = ml + ((s_lo - float(edges[0])) / span_x) * pw
+            sx1 = ml + ((s_hi - float(edges[0])) / span_x) * pw
+            parts.append(
+                f'<rect class="sigma-band" x="{sx0:.1f}" y="{mt}" '
+                f'width="{sx1 - sx0:.1f}" height="{ph}" fill="#2563eb" fill-opacity="0.08"/>'
+            )
+
+    # 零轴垂直参考线（正负盈亏边界）
+    if zero_split_color and float(edges[0]) < 0.0 < float(edges[-1]):
+        zx = ml + ((0.0 - float(edges[0])) / span_x) * pw
+        parts.append(
+            f'<line class="hist-zero-line" x1="{zx:.1f}" y1="{mt}" x2="{zx:.1f}" y2="{mt + ph}" '
+            f'stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 2"/>'
+        )
+
     for i in range(counts.size):
         c = int(counts[i])
         if c <= 0:
             continue
         x0 = ml + ((float(edges[i]) - float(edges[0])) / span_x) * pw
         x1 = ml + ((float(edges[i + 1]) - float(edges[0])) / span_x) * pw
-        bw = max(x1 - x0 - 1.5, 1.5)
+        bw = max(x1 - x0 - 1.0, 1.5)
         bh = (c / float(max_cnt)) * ph
         by = mt + ph - bh
         mid = 0.5 * (float(edges[i]) + float(edges[i + 1]))
         color = (pos_color if mid >= 0.0 else neg_color) if zero_split_color else neutral_color
         parts.append(
-            f'<rect x="{x0 + 0.75:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
-            f'rx="2" fill="{color}" fill-opacity="0.80"/>'
+            f'<rect x="{x0 + 0.5:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+            f'rx="1.5" fill="{color}" fill-opacity="0.82"/>'
         )
 
-    # 均值与中位数参考竖线
-    mean_v = float(np.mean(fin))
-    med_v = float(np.median(fin))
-    for val_ref, r_color, r_lbl, ly in (
-        (mean_v, "#2563eb", f"均值 {_fmt(mean_v, pct=x_pct, digits=digits)}", 12),
-        (med_v, "#f59e0b", f"中位 {_fmt(med_v, pct=x_pct, digits=digits)}", 23),
-    ):
-        rx = ml + ((val_ref - float(edges[0])) / span_x) * pw
-        rx = min(max(rx, ml), width - mr)
+    # 均值与中位数参考竖线 + 统一单行顶部图例（对齐 svg_line_chart 风格）
+    for val_ref, r_color in ((mean_v, "#2563eb"), (med_v, "#f59e0b")):
+        rx = min(max(ml + ((val_ref - float(edges[0])) / span_x) * pw, ml), width - mr)
         parts.append(
             f'<line x1="{rx:.1f}" y1="{mt}" x2="{rx:.1f}" y2="{mt + ph}" '
             f'stroke="{r_color}" stroke-width="1.5" stroke-dasharray="4 2"/>'
         )
-        lx = ml if r_color == "#2563eb" else ml + 120
-        parts.append(
-            f'<text x="{lx}" y="{ly}" font-size="10.5" fill="{r_color}" font-weight="600">'
-            f"{escape(r_lbl)}</text>"
+
+    legend_items: List[Tuple[str, str, str]] = [
+        ("dash", "#2563eb", f"均值 {_fmt(mean_v, pct=x_pct, digits=digits)}"),
+        ("dash", "#f59e0b", f"中位 {_fmt(med_v, pct=x_pct, digits=digits)}"),
+    ]
+    if use_sigma:
+        out_3s = int(np.sum((fin < mean_v - 3.0 * std_v) | (fin > mean_v + 3.0 * std_v)))
+        legend_items.append(
+            ("band", "#2563eb", f"±1σ ({_fmt(std_v, pct=x_pct, digits=digits)}, >3σ:{out_3s})")
         )
+    lx_cursor = float(ml)
+    for kind, l_color, l_txt in legend_items:
+        if kind == "band":
+            parts.append(
+                f'<rect x="{lx_cursor:.1f}" y="5" width="12" height="9" rx="1.5" '
+                f'fill="{l_color}" fill-opacity="0.18" stroke="{l_color}" stroke-opacity="0.4" stroke-width="0.8"/>'
+            )
+        else:
+            parts.append(
+                f'<line x1="{lx_cursor:.1f}" y1="9" x2="{lx_cursor + 12:.1f}" y2="9" '
+                f'stroke="{l_color}" stroke-width="2" stroke-dasharray="4 2"/>'
+            )
+        parts.append(
+            f'<text x="{lx_cursor + 16:.1f}" y="12" font-size="10.5" fill="var(--text)" '
+            f'font-weight="500">{escape(l_txt)}</text>'
+        )
+        lx_cursor += 122.0
 
     # X 轴首/中/尾刻度
     for frac, val_x, anchor in (

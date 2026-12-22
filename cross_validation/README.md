@@ -8,9 +8,9 @@
 | --- | --- | --- | --- |
 | `common.py` (`verify_primitives`) | 纯 `NumPy` 复权价、涨跌停/停牌掩码、Top-K 权重 | 全样本交易日 × 50 只主板 A 股 | 先逐元素校验 `Panel.adj_*`、`infer_limit_masks`、`backtest.top_k_weights`，消除循环论证 |
 | `verify_factor.py` | `SciPy` (`pearsonr`/`spearmanr`/`rankdata`) + `Polars`/`NumPy` | `entry=("open", "close")` × `respect_tradable=(True, False)` | `coverage`、`rank_autocorr`、`top_quantile_turnover`、IC/RankIC 全指标、Q1~Q5 与单调性、Long-Short（含夏普/回撤）、Top Excess、逐日 IC 序列与归档 JSON/CSV |
-| `verify_trigger.py` | `SciPy` (`ttest_1samp`) + 纯 `NumPy` | 多头金叉 (`+1`) / 空头死叉 (`-1`) / 多空混合 (`-1/0/+1`) × `open/close` × `tradable` | `total_long`/`total_short`、`active_days`、`coverage`、`peak_horizon`、收益/t-stat/胜率/盈亏比/P10/P90、`avg_mae`/`avg_mfe`、月度时间等权指标与归档 CSV/JSON |
-| `verify_strategy_ledger.py` | 零 `cq.engine` 纯 Python 逐日撮合账本 + 独立 FIFO 队列 | `matching_mode=("open", "close")` 全套 A 股规则 + 日频量比与同日双 Bar T+1 压力场景 + `backtest.strategy` 事件循环双轨 | `n_trades`、`total_fees`、全样本净值/现金曲线（`<1e-12`）、独立 FIFO 已实现/未实现盈亏与胜率/获利因子/盈亏比、Sortino/Calmar/MDD、沪深 300 基准归因、T+1 与量比截断显式触发 `>=50` 次、归档 CSV/JSON |
-| `verify_strategy_backtrader.py` | `Backtrader` 第三方回测引擎 | `matching_mode=("open"/set_coo, "close"/set_coc)` ×（`lot=1` 后复权精确对齐 + 原始价除权扩股等价性）+ `lot=100` 整手无微单场景 | `0` 拒单、微单上限、有效/精确成交笔数、`final_equity`、`total_fees`、**open 与 close 双模式全样本逐日净值曲线误差与相关性** |
+| `verify_trigger.py` | `SciPy` (`ttest_1samp`) + 纯 `NumPy` | 多头金叉 (`+1`) / 空头死叉 (`-1`) / 多空混合 (`-1/0/+1`) × `open/close` × `tradable` | `total_long`/`total_short`、`active_days`、`coverage`、`peak_horizon`、收益/t-stat/胜率/盈亏比/P10/P90、`avg_mae`/`avg_mfe`、月度时间等权指标、逐 Bar `long_count`/`short_count` 守恒与归档 CSV/JSON/Parquet |
+| `verify_strategy_ledger.py` | 零 `cq.engine` 纯 Python 逐日撮合账本 + 独立 FIFO 队列 | `matching_mode=("open", "close")` 全套 A 股规则 + 日频量比与同日双 Bar T+1 压力场景 + `backtest.strategy` 事件循环双轨 | `n_trades`、`total_fees`、全样本净值/现金/`cum_fees`/`gross_nav` 曲线（`<1e-12`）、`trades.adj_factor`、独立 FIFO 已实现/未实现盈亏与胜率/获利因子/盈亏比、逐回合 `mae`/`mfe`/`mfe_efficiency`、Sortino/Calmar/MDD、沪深 300 基准归因、T+1 与量比截断显式触发 `>=50` 次、归档 CSV/JSON |
+| `verify_strategy_backtrader.py` | `Backtrader` 第三方回测引擎 | `matching_mode=("open"/set_coo, "close"/set_coc)` ×（后复权精确对齐 + 原始价除权扩股等价性） | `0` 拒单、微单上限、有效成交笔数、`final_equity`、`total_fees`、**open 与 close 双模式全样本逐日净值曲线误差与相关性** |
 
 ## 一键运行
 

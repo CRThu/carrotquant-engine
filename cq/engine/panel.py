@@ -36,6 +36,7 @@ from cq.engine.time_utils import (
     extract_timestamps_series,
     parse_offset_ms,
     timestamps_to_day_keys,
+    validate_tz,
 )
 
 REQUIRED_OHLC_FIELDS: Tuple[str, ...] = ("open", "high", "low", "close")
@@ -201,7 +202,7 @@ class Panel:
         adj_factor_col: str = "back_adj_factor",
         adj_from_pre_close: bool = False,
         pre_close: Optional[np.ndarray] = None,
-        adj_tz: str = "UTC",
+        tz: Optional[str] = None,
         volume: Optional[np.ndarray] = None,
         amount: Optional[np.ndarray] = None,
         can_buy: Optional[np.ndarray] = None,
@@ -226,6 +227,15 @@ class Panel:
         self.symbol_to_idx: Dict[str, int] = {s: i for i, s in enumerate(sym_list)}
         self.shape: Tuple[int, int] = expected_shape
         self.n_steps, self.n_symbols = expected_shape
+        if tz is not None:
+            if not isinstance(tz, str) or not tz.strip():
+                raise ValueError(f"tz 必须为非空字符串或 None，实际为 {tz!r}。")
+            tz_clean = tz.strip()
+            validate_tz(tz_clean)
+            self.tz: Optional[str] = tz_clean
+        else:
+            self.tz = None
+        effective_tz = self.tz or "UTC"
 
         # 原始价格矩阵
         self.open: np.ndarray = _as_2d_float64(open, "open", expected_shape)
@@ -256,13 +266,13 @@ class Panel:
                 self.open,
                 self.close,
                 factor_col=adj_factor_col,
-                tz=adj_tz,
+                tz=effective_tz,
             )
             self.has_adj: bool = True
         elif adj_from_pre_close:
             if pre_close is None:
                 raise ValueError("adj_from_pre_close=True 时必须提供 pre_close 矩阵。")
-            day_keys = timestamps_to_day_keys(self.dates, adj_tz)
+            day_keys = timestamps_to_day_keys(self.dates, effective_tz)
             if len(np.unique(day_keys)) != len(day_keys):
                 raise ValueError(
                     "Panel 包含同日多根 Bar（分钟线/高频），不支持 adj_from_pre_close，"
@@ -581,6 +591,7 @@ class Panel:
             "matrix": dict(self.matrix) or None,
             "events": dict(self.events) or None,
             "fields": dict(self.fields) or None,
+            "tz": self.tz,
             "_ffill_close": self.ffill_close,
         }
         kwargs.update(overrides)
@@ -637,6 +648,7 @@ class Panel:
         ro.shape = self.shape
         ro.n_steps = self.n_steps
         ro.n_symbols = self.n_symbols
+        ro.tz = self.tz
 
         ro.open = _readonly_array_view(self.open)
         ro.high = _readonly_array_view(self.high)
@@ -693,7 +705,7 @@ class Panel:
         adj_factors: Optional[Any] = None,
         adj_factor_col: str = "back_adj_factor",
         adj_from_pre_close: bool = False,
-        adj_tz: str = "UTC",
+        tz: Optional[str] = None,
         benchmark: Optional[Any] = None,
         extra: Optional[Dict[str, Any]] = None,
         can_buy: Optional[np.ndarray] = None,
@@ -791,7 +803,7 @@ class Panel:
             adj_factor_col=adj_factor_col,
             adj_from_pre_close=adj_from_pre_close,
             pre_close=pre_close_arr,
-            adj_tz=adj_tz,
+            tz=tz,
             volume=raw_arrays.get("volume"),
             amount=raw_arrays.get("amount"),
             can_buy=can_buy,
@@ -809,7 +821,7 @@ class Panel:
         adj_factor_col: Optional[str] = None,
         adj_factors: Optional[Any] = None,
         adj_from_pre_close: bool = False,
-        adj_tz: str = "UTC",
+        tz: Optional[str] = None,
         extra_cols: Optional[Sequence[str]] = None,
         benchmark: Optional[np.ndarray] = None,
         can_buy: Optional[np.ndarray] = None,
@@ -877,7 +889,7 @@ class Panel:
             adj_factors=resolved_adj_factors,
             adj_from_pre_close=adj_from_pre_close,
             pre_close=pre_close_mat,
-            adj_tz=adj_tz,
+            tz=tz,
             volume=vol_mat,
             amount=amt_mat,
             can_buy=can_buy,

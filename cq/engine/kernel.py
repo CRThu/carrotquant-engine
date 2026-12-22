@@ -43,13 +43,9 @@ def resolve_backtest_config(
 def _calc_commission_jit(
     notional: float,
     commission_rate: float,
-    min_commission: float,
 ) -> float:
-    """单点佣金计算原语"""
-    comm = notional * commission_rate
-    if min_commission > 0.0 and comm < min_commission:
-        return min_commission
-    return comm
+    """双边等率手续费计算原语"""
+    return notional * commission_rate
 
 
 @njit(nogil=True, cache=True)
@@ -212,10 +208,7 @@ def execute_trade_jit(
     can_sell_flag: bool,
     bar_volume: float,
     commission_rate: float,
-    min_commission: float,
-    stamp_duty_rate: float,
     slippage: float,
-    lot_size: int,
     max_volume_ratio: float,
     enable_t1: bool,
 ) -> Tuple[float, float, float, float]:
@@ -250,13 +243,6 @@ def execute_trade_jit(
             if shares > vol_cap:
                 shares = vol_cap
 
-        if lot_size > 1:
-            # A 股零股清仓规则：若卖出全部可用仓位（含不足一手的零股），允许整笔清零
-            if shares >= avail - 1e-9:
-                shares = avail
-            else:
-                shares = np.floor(shares / lot_size) * lot_size
-
         if shares <= 0.0:
             return 0.0, 0.0, 0.0, cash
 
@@ -265,8 +251,7 @@ def execute_trade_jit(
             return 0.0, 0.0, 0.0, cash
 
         notional = shares * fill_price
-        comm = _calc_commission_jit(notional, commission_rate, min_commission)
-        fee = comm + notional * stamp_duty_rate
+        fee = _calc_commission_jit(notional, commission_rate)
         # 现货非负现金兜底：极小额碎股卖出费用上限不超过账户可用资金 + 卖出所得
         max_payable = cash + notional
         if fee > max_payable:
@@ -302,44 +287,26 @@ def execute_trade_jit(
             if shares > vol_cap:
                 shares = vol_cap
 
-        max_by_rate = cash / (fill_price * (1.0 + commission_rate))
-        if min_commission > 0.0:
-            if cash <= min_commission:
-                return 0.0, 0.0, 0.0, cash
-            max_by_min = (cash - min_commission) / fill_price
-            max_affordable = max_by_rate if max_by_rate < max_by_min else max_by_min
-        else:
-            max_affordable = max_by_rate
+        max_affordable = cash / (fill_price * (1.0 + commission_rate))
 
         if shares > max_affordable:
             shares = max_affordable
-
-        if lot_size > 1:
-            shares = np.floor(shares / lot_size) * lot_size
 
         if shares <= 0.0:
             return 0.0, 0.0, 0.0, cash
 
         notional = shares * fill_price
-        comm = _calc_commission_jit(notional, commission_rate, min_commission)
+        comm = _calc_commission_jit(notional, commission_rate)
         total_cost = notional + comm
 
         # 浮点舍入保护：防止 total_cost 略微超过 cash 导致微负现金
         if total_cost > cash + 1e-9:
-            if lot_size > 1:
-                shares -= float(lot_size)
-                if shares <= 0.0:
-                    return 0.0, 0.0, 0.0, cash
-                notional = shares * fill_price
-                comm = _calc_commission_jit(notional, commission_rate, min_commission)
-                total_cost = notional + comm
-            else:
-                shares = max_affordable * (1.0 - 1e-12)
-                if shares <= 0.0:
-                    return 0.0, 0.0, 0.0, cash
-                notional = shares * fill_price
-                comm = _calc_commission_jit(notional, commission_rate, min_commission)
-                total_cost = notional + comm
+            shares = max_affordable * (1.0 - 1e-12)
+            if shares <= 0.0:
+                return 0.0, 0.0, 0.0, cash
+            notional = shares * fill_price
+            comm = _calc_commission_jit(notional, commission_rate)
+            total_cost = notional + comm
 
         new_cash = cash - total_cost
         if new_cash < 0.0 and new_cash > -1e-9:
@@ -412,13 +379,11 @@ def _record_order_diag_jit(
     pre_cash: float,
     avail_pos: float,
     commission_rate: float,
-    min_commission: float,
     slippage: float,
-    lot_size: int,
     max_volume_ratio: float,
 ) -> None:
     """
-    对未完全成交的订单做单点轻量归因（0=untradable, 1=lot_size, 2=cash, 3=volume）。
+    对未完全成交的订单做单点轻量归因（0=untradable, 1=cash, 2=volume）。
     仅统计实际发生拦截或截断的订单，避免热路径额外分支。
     """
     if req_shares <= 0.0 or filled_shares >= req_shares - 1e-6:
@@ -437,10 +402,7 @@ def _record_order_diag_jit(
             return
         if max_volume_ratio > 0.0 and np.isfinite(bar_volume):
             if bar_volume <= 0.0 or eff_req > bar_volume * max_volume_ratio + 1e-6:
-                exec_counts[3] += 1
-                return
-        if lot_size > 1 and filled_shares == 0.0:
-            exec_counts[1] += 1
+                exec_counts[2] += 1
         return
 
     # 买单归因
@@ -449,25 +411,17 @@ def _record_order_diag_jit(
         return
     if max_volume_ratio > 0.0 and np.isfinite(bar_volume):
         if bar_volume <= 0.0 or req_shares > bar_volume * max_volume_ratio + 1e-6:
-            exec_counts[3] += 1
+            exec_counts[2] += 1
             return
     fill_price = exec_price * (1.0 + slippage)
     if fill_price <= 0.0:
         exec_counts[0] += 1
         return
-    if pre_cash <= 0.0 or (min_commission > 0.0 and pre_cash <= min_commission):
-        exec_counts[2] += 1
+    if pre_cash <= 0.0:
+        exec_counts[1] += 1
         return
-    max_by_rate = pre_cash / (fill_price * (1.0 + commission_rate))
-    if min_commission > 0.0:
-        max_by_min = (pre_cash - min_commission) / fill_price
-        max_aff = max_by_rate if max_by_rate < max_by_min else max_by_min
-    else:
-        max_aff = max_by_rate
+    max_aff = pre_cash / (fill_price * (1.0 + commission_rate))
     if max_aff < req_shares - 1e-6:
-        exec_counts[2] += 1
-        return
-    if lot_size > 1 and filled_shares == 0.0:
         exec_counts[1] += 1
 
 
@@ -487,10 +441,7 @@ def execute_bar_orders_jit(
     vol_row: np.ndarray,
     has_volume: bool,
     commission_rate: float,
-    min_commission: float,
-    stamp_duty_rate: float,
     slippage: float,
-    lot_size: int,
     max_volume_ratio: float,
     enable_t1: bool,
 ) -> Tuple[
@@ -511,7 +462,7 @@ def execute_bar_orders_jit(
     Returns:
         (new_cash, bar_fees, bar_turnover, filled_syms, filled_sides, filled_shares, filled_prices, filled_fees, exec_counts)
     """
-    exec_counts = np.zeros(4, dtype=np.int64)
+    exec_counts = np.zeros(3, dtype=np.int64)
     n_orders = order_types.size
     if n_orders == 0:
         empty_i32 = np.empty(0, dtype=np.int32)
@@ -580,10 +531,7 @@ def execute_bar_orders_jit(
                 can_sell_row[s_idx],
                 b_vol,
                 commission_rate,
-                min_commission,
-                stamp_duty_rate,
                 slippage,
-                lot_size,
                 max_volume_ratio,
                 enable_t1,
             )
@@ -599,9 +547,7 @@ def execute_bar_orders_jit(
                 pre_cash,
                 avail_pos,
                 commission_rate,
-                min_commission,
                 slippage,
-                lot_size,
                 max_volume_ratio,
             )
             if filled > 0.0:
@@ -634,10 +580,7 @@ def execute_bar_orders_jit(
                 can_sell_row[s_idx],
                 b_vol,
                 commission_rate,
-                min_commission,
-                stamp_duty_rate,
                 slippage,
-                lot_size,
                 max_volume_ratio,
                 enable_t1,
             )
@@ -653,9 +596,7 @@ def execute_bar_orders_jit(
                 pre_cash,
                 0.0,
                 commission_rate,
-                min_commission,
                 slippage,
-                lot_size,
                 max_volume_ratio,
             )
             if filled > 0.0:
@@ -699,13 +640,9 @@ def run_weights_jit(
     initial_cash: float,
     is_open_mode: bool,
     commission_rate: float,
-    min_commission: float,
-    stamp_duty_rate: float,
     slippage: float,
-    lot_size: int,
     max_volume_ratio: float,
     enable_t1: bool,
-    record_positions: bool,
 ) -> Tuple[
     np.ndarray,
     np.ndarray,
@@ -741,11 +678,8 @@ def run_weights_jit(
     turnover = np.zeros(n_steps, dtype=np.float64)
     holding_counts = np.zeros(n_steps, dtype=np.int32)
     top5_weight = np.zeros(n_steps, dtype=np.float64)
-    exec_counts = np.zeros(4, dtype=np.int64)
-    if record_positions:
-        pos_history = np.empty((n_steps, n_symbols), dtype=np.float64)
-    else:
-        pos_history = np.empty((0, 0), dtype=np.float64)
+    exec_counts = np.zeros(3, dtype=np.int64)
+    pos_history = np.empty((n_steps, n_symbols), dtype=np.float64)
 
     init_cap = n_steps * 8
     if init_cap < 256:
@@ -853,10 +787,7 @@ def run_weights_jit(
                             can_sell[t, i],
                             b_vol,
                             commission_rate,
-                            min_commission,
-                            stamp_duty_rate,
                             slippage,
-                            lot_size,
                             max_volume_ratio,
                             enable_t1,
                         )
@@ -872,9 +803,7 @@ def run_weights_jit(
                             pre_cash,
                             avail_pos,
                             commission_rate,
-                            min_commission,
                             slippage,
-                            lot_size,
                             max_volume_ratio,
                         )
                         if filled > 0.0:
@@ -913,10 +842,7 @@ def run_weights_jit(
                             can_sell[t, i],
                             b_vol,
                             commission_rate,
-                            min_commission,
-                            stamp_duty_rate,
                             slippage,
-                            lot_size,
                             max_volume_ratio,
                             enable_t1,
                         )
@@ -932,9 +858,7 @@ def run_weights_jit(
                             pre_cash,
                             0.0,
                             commission_rate,
-                            min_commission,
                             slippage,
-                            lot_size,
                             max_volume_ratio,
                         )
                         if filled > 0.0:
@@ -964,9 +888,8 @@ def run_weights_jit(
         h_cnt, t5_w = compute_bar_breadth_jit(positions, avg_costs, ffill_close[t], eq_now)
         holding_counts[t] = h_cnt
         top5_weight[t] = t5_w
-        if record_positions:
-            for i in range(n_symbols):
-                pos_history[t, i] = positions[i]
+        for i in range(n_symbols):
+            pos_history[t, i] = positions[i]
 
     return (
         equity_curve,

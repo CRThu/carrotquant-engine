@@ -428,12 +428,20 @@ class TriggerResult:
         if self._series_df is None:
             n = int(self.n_steps)
             ts = self.dates[:n] if self.dates.size >= n else np.zeros(n, dtype=np.int64)
+            long_cnt = np.zeros(n, dtype=np.int64)
+            short_cnt = np.zeros(n, dtype=np.int64)
+            if self._trig_t.size > 0 and n > 0:
+                valid = (self._trig_t >= 0) & (self._trig_t < n)
+                np.add.at(long_cnt, self._trig_t[valid & (self._trig_dir > 0)], 1)
+                np.add.at(short_cnt, self._trig_t[valid & (self._trig_dir < 0)], 1)
             cols: Dict[str, Any] = {
                 "step": np.arange(n, dtype=np.int64),
                 "timestamp": ts,
                 "datetime": ts_array_to_iso_series(ts, tz=self.tz),
                 "coverage": np.asarray(self.coverage_series, dtype=np.float64),
                 "trigger_count": np.asarray(self.trigger_counts_series, dtype=np.int64),
+                "long_count": long_cnt,
+                "short_count": short_cnt,
             }
             self._series_df = pl.DataFrame(cols)
         return self._series_df

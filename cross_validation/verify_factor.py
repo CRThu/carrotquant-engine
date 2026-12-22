@@ -286,15 +286,15 @@ def run_factor_verification(ds: SampleDataset) -> VerificationSuite:
                 rep_json = json.loads(files["json"].read_text(encoding="utf-8"))
                 series_df = pl.read_csv(files["series"])
                 raw_pq = pl.read_parquet(files["raw_factor"])
-                suite.check_equal(case, "bundle.report_type", rep_json["report_type"], "factor")
-                suite.check_equal(case, "bundle.schema_version", rep_json["schema_version"], "2.0")
+                suite.check_equal(case, "bundle.report_type", rep_json["metadata"]["type"], "factor")
+                suite.check_equal(case, "bundle.schema_version", rep_json["metadata"]["version"]["schema"], "1.0")
                 suite.check_equal(case, "bundle.series_rows", series_df.height, t_len)
                 suite.check_equal(case, "bundle.series_has_q1_cum", "q1_cum_return" in series_df.columns, True)
                 suite.check_equal(case, "bundle.raw_factor_rows", raw_pq.height, int(np.sum(np.isfinite(ds.ma_spread))))
                 suite.check_close(
                     case,
                     "bundle.json_ic_h5",
-                    rep_json["summary"]["ic_summary"]["5"]["ic_mean"],
+                    rep_json["tables"]["horizons"]["5"]["ic"],
                     fac_res.ic_summary[5]["ic_mean"],
                     atol=1e-12,
                 )

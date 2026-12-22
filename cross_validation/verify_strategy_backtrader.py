@@ -4,11 +4,10 @@
 完全使用 common.py 独立派生的 adj_* 与 independent_top_k_weights，杜绝循环论证。
 覆盖条件（全样本交易日 × 50 只主板 A 股）：
 1. matching_mode="open" (cheat_on_open + broker.set_coo(True) + slip_match=True):
-   - (1a) 同口径后复权价精确对齐 (lot_size=1)：校验 0 拒单、微单总额上限、有效笔数、总费用、全序列逐日净值误差与相关性
+   - (1a) 同口径后复权价精确对齐：校验 0 拒单、微单总额上限、有效笔数、总费用、全序列逐日净值误差与相关性
    - (1b) cq.engine【原始价 + adj_factors 除权扩股】vs Backtrader【后复权价】：校验全序列逐日净值误差与相关性
-   - (1c) 整手交易场景 (lot_size=100)：零微单过滤，校验绝对精确成交笔数、净值曲线、总费用
 2. matching_mode="close" (broker.set_coc(True) + slip_match=True):
-   - (2a) 同口径后复权价精确对齐 (lot_size=1)：补齐全序列逐日收盘净值曲线误差与相关性校验
+   - (2a) 同口径后复权价精确对齐：补齐全序列逐日收盘净值曲线误差与相关性校验
    - (2b) cq.engine【原始价 + adj_factors 除权扩股】vs Backtrader【后复权价】：校验全序列逐日收盘净值误差与相关性
 """
 
@@ -26,7 +25,6 @@ import polars as pl
 
 from cq.engine import (
     BacktestConfig,
-    MetricsConfig,
     Panel,
     backtest,
 )
@@ -38,22 +36,18 @@ else:
     from .common import SampleDataset, VerificationSuite, independent_top_k_weights, load_sample_dataset
 
 
-class AShareCommission(bt.CommInfoBase):
-    """A 股单边佣金 0.03% + 卖出印花税 0.05%"""
+class SymmetricCommission(bt.CommInfoBase):
+    """双边等率手续费模型（对齐 cq.engine BacktestConfig.commission_rate）"""
 
     params = (
         ("commission", 0.0003),
-        ("stamp_duty", 0.0005),
         ("stocklike", True),
         ("commtype", bt.CommInfoBase.COMM_PERC),
         ("percabs", True),
     )
 
     def _getcommission(self, size, price, pseudoexec):
-        notional = abs(size) * price
-        if size > 0:
-            return notional * self.p.commission
-        return notional * (self.p.commission + self.p.stamp_duty)
+        return abs(size) * price * self.p.commission
 
 
 class _OpenAlignedStrategy(bt.Strategy):
@@ -62,9 +56,7 @@ class _OpenAlignedStrategy(bt.Strategy):
     params = (
         ("weights", None),
         ("comm_rate", 0.0003),
-        ("stamp_rate", 0.0005),
         ("slip", 0.0005),
-        ("lot_size", 1),
     )
 
     def __init__(self):
@@ -86,7 +78,6 @@ class _OpenAlignedStrategy(bt.Strategy):
         if not np.any(np.isfinite(w_row)):
             return
 
-        lot = int(self.p.lot_size)
         cash = float(self.broker.getcash())
         exec_eq = cash
         for d in self.datas:
@@ -106,27 +97,21 @@ class _OpenAlignedStrategy(bt.Strategy):
             diff_val = exec_eq * w - pos * px_open
             if w == 0.0 and pos > 0.0:
                 self.sell(data=d, size=pos, exectype=bt.Order.Market)
-                cash += pos * px_open * (1.0 - self.p.slip) * (1.0 - self.p.comm_rate - self.p.stamp_rate)
+                cash += pos * px_open * (1.0 - self.p.slip) * (1.0 - self.p.comm_rate)
             elif diff_val < -1e-9 and pos > 0.0:
                 qty = min(pos, (-diff_val) / px_open)
-                if lot > 1:
-                    qty = pos if qty >= pos - 1e-9 else math.floor(qty / lot) * lot
                 if qty > 1e-12:
                     self.sell(data=d, size=qty, exectype=bt.Order.Market)
-                    cash += qty * px_open * (1.0 - self.p.slip) * (1.0 - self.p.comm_rate - self.p.stamp_rate)
+                    cash += qty * px_open * (1.0 - self.p.slip) * (1.0 - self.p.comm_rate)
             elif diff_val > 1e-9:
                 buys.append((d, diff_val, px_open))
 
         for d, diff_val, px_open in buys:
             exec_px = px_open * (1.0 + self.p.slip)
             qty = diff_val / px_open
-            if lot > 1:
-                qty = math.floor(qty / lot) * lot
             cost = qty * exec_px * (1.0 + self.p.comm_rate)
             if cost > cash - 1e-9:
                 qty = max(0.0, ((cash - 1e-9) / (1.0 + self.p.comm_rate)) / exec_px)
-                if lot > 1:
-                    qty = math.floor(qty / lot) * lot
                 cost = qty * exec_px * (1.0 + self.p.comm_rate)
             if qty > 1e-12:
                 self.buy(data=d, size=qty, exectype=bt.Order.Market)
@@ -148,9 +133,7 @@ class _CloseAlignedStrategy(bt.Strategy):
     params = (
         ("weights", None),
         ("comm_rate", 0.0003),
-        ("stamp_rate", 0.0005),
         ("slip", 0.0005),
-        ("lot_size", 1),
     )
 
     def __init__(self):
@@ -181,7 +164,6 @@ class _CloseAlignedStrategy(bt.Strategy):
         if not np.any(np.isfinite(w_row)):
             return
 
-        lot = int(self.p.lot_size)
         cash = float(self.broker.getcash())
         exec_eq = cash
         for d in self.datas:
@@ -201,27 +183,21 @@ class _CloseAlignedStrategy(bt.Strategy):
             diff_val = exec_eq * w - pos * px_close
             if w == 0.0 and pos > 0.0:
                 self.sell(data=d, size=pos, exectype=bt.Order.Market)
-                cash += pos * px_close * (1.0 - self.p.slip) * (1.0 - self.p.comm_rate - self.p.stamp_rate)
+                cash += pos * px_close * (1.0 - self.p.slip) * (1.0 - self.p.comm_rate)
             elif diff_val < -1e-9 and pos > 0.0:
                 qty = min(pos, (-diff_val) / px_close)
-                if lot > 1:
-                    qty = pos if qty >= pos - 1e-9 else math.floor(qty / lot) * lot
                 if qty > 1e-12:
                     self.sell(data=d, size=qty, exectype=bt.Order.Market)
-                    cash += qty * px_close * (1.0 - self.p.slip) * (1.0 - self.p.comm_rate - self.p.stamp_rate)
+                    cash += qty * px_close * (1.0 - self.p.slip) * (1.0 - self.p.comm_rate)
             elif diff_val > 1e-9:
                 buys.append((d, diff_val, px_close))
 
         for d, diff_val, px_close in buys:
             exec_px = px_close * (1.0 + self.p.slip)
             qty = diff_val / px_close
-            if lot > 1:
-                qty = math.floor(qty / lot) * lot
             cost = qty * exec_px * (1.0 + self.p.comm_rate)
             if cost > cash - 1e-9:
                 qty = max(0.0, ((cash - 1e-9) / (1.0 + self.p.comm_rate)) / exec_px)
-                if lot > 1:
-                    qty = math.floor(qty / lot) * lot
                 cost = qty * exec_px * (1.0 + self.p.comm_rate)
             if qty > 1e-12:
                 self.buy(data=d, size=qty, exectype=bt.Order.Market)
@@ -255,8 +231,6 @@ def _run_bt(
     symbols: List[str],
     weights: np.ndarray,
     mode: Literal["open", "close"],
-    *,
-    lot_size: int = 1,
 ) -> Dict[str, object]:
     if mode == "open":
         cerebro = bt.Cerebro(cheat_on_open=True, stdstats=False)
@@ -271,13 +245,13 @@ def _run_bt(
 
     cerebro.broker.setcash(1_000_000.0)
     cerebro.broker.set_checksubmit(False)
-    cerebro.broker.addcommissioninfo(AShareCommission())
+    cerebro.broker.addcommissioninfo(SymmetricCommission())
     cerebro.broker.set_slippage_perc(
         0.0005, slip_open=True, slip_limit=True, slip_match=True, slip_out=True
     )
     for j, df_s in enumerate(feeds):
         cerebro.adddata(bt.feeds.PandasData(dataname=df_s), name=symbols[j])
-    cerebro.addstrategy(strat_cls, weights=weights, lot_size=lot_size)
+    cerebro.addstrategy(strat_cls, weights=weights)
     strat = cerebro.run()[0]
 
     final_eq = float(cerebro.broker.getvalue())
@@ -317,10 +291,7 @@ def run_strategy_backtrader_verification(ds: SampleDataset) -> VerificationSuite
             initial_cash=1_000_000.0,
             matching_mode=mode,
             commission_rate=0.0003,
-            min_commission=0.0,
-            stamp_duty_rate=0.0005,
             slippage=0.0005,
-            lot_size=1,
             max_volume_ratio=1.0,
             enable_t1=False,
             freq="1d",
@@ -328,12 +299,12 @@ def run_strategy_backtrader_verification(ds: SampleDataset) -> VerificationSuite
         )
         cq_adj_run = backtest.weights(weights, panel_adj, config=cfg)
         cq_adj = cq_adj_run.result
-        cq_adj_m = cq_adj_run.analyze(config=MetricsConfig(risk_free_rate=0.02))
+        cq_adj_m = cq_adj_run.analyze(risk_free_rate=0.02)
         cq_raw_run = backtest.weights(weights, panel_raw, config=cfg)
         cq_raw = cq_raw_run.result
-        cq_raw_m = cq_raw_run.analyze(config=MetricsConfig(risk_free_rate=0.02))
+        cq_raw_m = cq_raw_run.analyze(risk_free_rate=0.02)
 
-        bt_out = _run_bt(bt_feeds, ds.symbols, weights, mode, lot_size=1)
+        bt_out = _run_bt(bt_feeds, ds.symbols, weights, mode)
         bt_eq = bt_out["equity_curve"]
 
         # (a) 同口径后复权价：Backtrader vs cq.engine(adj_only) 严格对齐
@@ -341,7 +312,7 @@ def run_strategy_backtrader_verification(ds: SampleDataset) -> VerificationSuite
         dust_notional = float(dust_df["value"].sum()) if dust_df.height > 0 else 0.0
         cq_non_dust_trades = int(cq_adj.trades.height - dust_df.height)
 
-        case_a = f"mode={mode}, adj_exact (lot=1, BT vs cq.engine)"
+        case_a = f"mode={mode}, adj_exact (BT vs cq.engine)"
         suite.check_equal(case_a, "bt_zero_rejected", bt_out["n_rejected"], 0)
         suite.check_equal(case_a, "equity_curve_len", int(bt_eq.size), panel_adj.n_steps)
         suite.check_le(case_a, "dust_trades_count", dust_df.height, 5)
@@ -364,35 +335,6 @@ def run_strategy_backtrader_verification(ds: SampleDataset) -> VerificationSuite
         suite.check_close(case_b, "total_fees", cq_raw_m.total_fees, bt_out["total_fees"], rtol=1e-9, atol=1e-4)
         suite.check_le(case_b, "equity_curve_max_rel_diff", max_rel_b, 1e-10)
         suite.check_ge(case_b, "equity_curve_corr", corr_b, 0.9999999999)
-
-    # (c) 整手交易场景 (lot_size=100)：零微单过滤，绝对精确比对笔数与全序列净值
-    case_c = "mode=open, adj_exact (lot=100, zero dust filter)"
-    cfg_lot100 = BacktestConfig(
-        initial_cash=1_000_000.0,
-        matching_mode="open",
-        commission_rate=0.0003,
-        min_commission=0.0,
-        stamp_duty_rate=0.0005,
-        slippage=0.0005,
-        lot_size=100,
-        max_volume_ratio=1.0,
-        enable_t1=False,
-        freq="1d",
-        tz="Asia/Shanghai",
-    )
-    cq_100_run = backtest.weights(weights, panel_adj, config=cfg_lot100)
-    cq_100 = cq_100_run.result
-    cq_100_m = cq_100_run.analyze(config=MetricsConfig(risk_free_rate=0.02))
-    bt_100 = _run_bt(bt_feeds, ds.symbols, weights, "open", lot_size=100)
-    bt_100_eq = bt_100["equity_curve"]
-    max_rel_100 = float(np.max(np.abs(cq_100.equity_curve - bt_100_eq) / np.maximum(np.abs(bt_100_eq), 1.0)))
-
-    suite.check_equal(case_c, "bt_zero_rejected", bt_100["n_rejected"], 0)
-    suite.check_ge(case_c, "n_trades_non_trivial", bt_100["n_trades"], 1500)
-    suite.check_equal(case_c, "n_trades_exact", cq_100_m.n_trades, bt_100["n_trades"])
-    suite.check_close(case_c, "final_equity", cq_100_m.final_equity, bt_100["final_equity"], rtol=1e-10, atol=1e-4)
-    suite.check_close(case_c, "total_fees", cq_100_m.total_fees, bt_100["total_fees"], rtol=1e-10, atol=1e-4)
-    suite.check_le(case_c, "equity_curve_max_rel_diff", max_rel_100, 1e-10)
 
     return suite
 

@@ -1,0 +1,35 @@
+# 标准 3 段研究配置模板（data / backtest / report）
+data:
+  # 若未设置环境变量 CQDATA_CONFIG，可取消注释下一行指向本地 cqdata.yaml
+  # cqdata_config: D:/QuantProd/config/cqdata.yaml
+  # source: qmt                         # 单源简写示例；多源时用下方精确 {表全称: 数据源} 映射
+  source:
+    ashare.kline.1d: qmt
+    ashare.adj_factor: qmt
+    aindex.kline.1d: qmt
+    # ashare.dragon_tiger: eastmoney    # 龙虎榜等其他表直接用 cfg.data.source["ashare.dragon_tiger"] 读取
+  benchmark:                            # 可选：1D 基准参考线（配了就自动拉，不用时注释掉）
+    table: aindex.kline.1d
+    symbol: sh.000300
+    # source: baostock                  # 可选：显式覆盖基准源
+
+backtest:
+  freq: 1d
+  # start_date: 2024-01-01              # 可选回测起始日期（不填则加载全部可用日期）
+  # end_date: 2025-12-31                # 可选回测结束日期
+  # initial_cash: 1000000.0
+  # matching_mode: open                 # open | close
+  # commission_rate: 0.0003             # 双边等率手续费
+  # slippage: 0.0002
+  # max_volume_ratio: 0.1
+  # enable_t1: true
+  # tz: null                            # null 时自动读取主表 metadata timezone
+
+report:
+  dir: ./reports
+  # data_format: parquet                # parquet | csv | json
+  # theme: light                        # light | dark
+  # risk_free_rate: 0.0
+  # rolling_window: 60
+  # top_n_symbols: 10
+  # max_chart_points: 500

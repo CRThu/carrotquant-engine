@@ -52,58 +52,56 @@ def _make_panel(
 class TestExecuteTradeJit:
     """共享单笔撮合内核物理规则与边界分支验证"""
 
-    def test_buy_and_sell_fees_slippage_lot_size_and_odd_lot_liquidation(self):
+    def test_buy_and_sell_fees_slippage_and_t1(self):
         pos = np.zeros(2, dtype=np.float64)
         avail = np.zeros(2, dtype=np.float64)
         avg = np.zeros(2, dtype=np.float64)
 
-        # 买入：价格 10.0，滑点 1% -> 成交价 10.1；请求 250 股 -> 整手 200 股；佣金 2020*0.0003=0.606 < 5 -> 5.0
+        # 买入：价格 10.0，滑点 1% -> 成交价 10.1；精确按请求 250 股成交；双边等率手续费 2525 * 0.0003
         filled, price, fee, cash = execute_trade_jit(
             10_000.0, pos, avail, avg, 0, 1, 250.0, 10.0,
-            True, True, 100_000.0, 0.0003, 5.0, 0.0005, 0.01, 100, 0.1, True,
+            True, True, 100_000.0, 0.0003, 0.01, 0.1, True,
         )
-        assert filled == 200.0
+        assert filled == 250.0
         assert price == pytest.approx(10.1)
-        assert fee == pytest.approx(5.0)
-        assert cash == pytest.approx(10_000.0 - 200.0 * 10.1 - 5.0)
-        assert pos[0] == 200.0
+        assert fee == pytest.approx(250.0 * 10.1 * 0.0003)
+        assert cash == pytest.approx(10_000.0 - 250.0 * 10.1 - fee)
+        assert pos[0] == 250.0
         assert avail[0] == 0.0  # T+1 当日不可卖
         assert avg[0] == pytest.approx(10.1)
 
         # T+1 同日尝试卖出应被拦截
         f2, _, _, cash2 = execute_trade_jit(
-            cash, pos, avail, avg, 0, -1, 200.0, 10.0,
-            True, True, 100_000.0, 0.0003, 5.0, 0.0005, 0.01, 100, 0.1, True,
+            cash, pos, avail, avg, 0, -1, 250.0, 10.0,
+            True, True, 100_000.0, 0.0003, 0.01, 0.1, True,
         )
         assert f2 == 0.0
         assert cash2 == cash
 
-        # 模拟次日解冻，并人为制造零股 150 股验证零股整笔清仓
+        # 模拟次日解冻，分两笔卖出并校验重置 avg_costs
         pos[0] = 150.0
         avail[0] = 150.0
-        # 部分卖出 120 股 -> 向下取整为 100 股
         f3, p3, fee3, cash3 = execute_trade_jit(
             cash, pos, avail, avg, 0, -1, 120.0, 10.0,
-            True, True, 100_000.0, 0.0003, 5.0, 0.0005, 0.01, 100, 0.1, True,
+            True, True, 100_000.0, 0.0003, 0.01, 0.1, True,
         )
-        assert f3 == 100.0
+        assert f3 == 120.0
         assert p3 == pytest.approx(9.9)
-        assert fee3 == pytest.approx(5.0 + 100.0 * 9.9 * 0.0005)
-        assert pos[0] == 50.0
-        assert avail[0] == 50.0
+        assert fee3 == pytest.approx(120.0 * 9.9 * 0.0003)
+        assert pos[0] == 30.0
+        assert avail[0] == 30.0
 
-        # 剩余 50 股零股全卖 -> 允许整笔卖清并重置 avg_costs
         f4, p4, fee4, cash4 = execute_trade_jit(
-            cash3, pos, avail, avg, 0, -1, 50.0, 10.0,
-            True, True, 100_000.0, 0.0003, 5.0, 0.0005, 0.01, 100, 0.1, True,
+            cash3, pos, avail, avg, 0, -1, 30.0, 10.0,
+            True, True, 100_000.0, 0.0003, 0.01, 0.1, True,
         )
-        assert f4 == 50.0
+        assert f4 == 30.0
         assert p4 == pytest.approx(9.9)
-        assert fee4 == pytest.approx(5.0 + 50.0 * 9.9 * 0.0005)
+        assert fee4 == pytest.approx(30.0 * 9.9 * 0.0003)
         assert pos[0] == 0.0
         assert avail[0] == 0.0
         assert avg[0] == 0.0
-        assert cash4 == pytest.approx(cash3 + 50.0 * 9.9 - fee4)
+        assert cash4 == pytest.approx(cash3 + 30.0 * 9.9 - fee4)
 
     def test_edge_cases_and_rejection_guards(self):
         pos = np.array([100.0], dtype=np.float64)
@@ -111,39 +109,37 @@ class TestExecuteTradeJit:
         avg = np.array([10.0], dtype=np.float64)
 
         # 非法请求量 / 非法价格 / 无效 side
-        assert execute_trade_jit(1000.0, pos, avail, avg, 0, 1, 0.0, 10.0, True, True, np.nan, 0.0, 0.0, 0.0, 0.0, 1, 0.0, False)[0] == 0.0
-        assert execute_trade_jit(1000.0, pos, avail, avg, 0, 1, 10.0, np.nan, True, True, np.nan, 0.0, 0.0, 0.0, 0.0, 1, 0.0, False)[0] == 0.0
-        assert execute_trade_jit(1000.0, pos, avail, avg, 0, 0, 10.0, 10.0, True, True, np.nan, 0.0, 0.0, 0.0, 0.0, 1, 0.0, False)[0] == 0.0
+        assert execute_trade_jit(1000.0, pos, avail, avg, 0, 1, 0.0, 10.0, True, True, np.nan, 0.0, 0.0, 0.0, False)[0] == 0.0
+        assert execute_trade_jit(1000.0, pos, avail, avg, 0, 1, 10.0, np.nan, True, True, np.nan, 0.0, 0.0, 0.0, False)[0] == 0.0
+        assert execute_trade_jit(1000.0, pos, avail, avg, 0, 0, 10.0, 10.0, True, True, np.nan, 0.0, 0.0, 0.0, False)[0] == 0.0
 
-        # 不可买 / 不可卖 / 现金不足 min_commission / 现金不足一手
-        assert execute_trade_jit(1000.0, pos, avail, avg, 0, 1, 10.0, 10.0, False, True, np.nan, 0.0, 0.0, 0.0, 0.0, 1, 0.0, False)[0] == 0.0
-        assert execute_trade_jit(1000.0, pos, avail, avg, 0, -1, 10.0, 10.0, True, False, np.nan, 0.0, 0.0, 0.0, 0.0, 1, 0.0, False)[0] == 0.0
-        assert execute_trade_jit(5.0, pos, avail, avg, 0, 1, 10.0, 10.0, True, True, np.nan, 0.0003, 5.0, 0.0, 0.0, 1, 0.0, False)[0] == 0.0
-        assert execute_trade_jit(500.0, pos, avail, avg, 0, 1, 100.0, 10.0, True, True, np.nan, 0.0, 0.0, 0.0, 0.0, 100, 0.0, False)[0] == 0.0
+        # 不可买 / 不可卖 / 现金为 0
+        assert execute_trade_jit(1000.0, pos, avail, avg, 0, 1, 10.0, 10.0, False, True, np.nan, 0.0, 0.0, 0.0, False)[0] == 0.0
+        assert execute_trade_jit(1000.0, pos, avail, avg, 0, -1, 10.0, 10.0, True, False, np.nan, 0.0, 0.0, 0.0, False)[0] == 0.0
+        assert execute_trade_jit(0.0, pos, avail, avg, 0, 1, 10.0, 10.0, True, True, np.nan, 0.0003, 0.0, 0.0, False)[0] == 0.0
 
         # 成交量上限截断（买 & 卖）
         f_buy, _, _, _ = execute_trade_jit(
             100_000.0, pos, avail, avg, 0, 1, 500.0, 10.0,
-            True, True, 2000.0, 0.0, 0.0, 0.0, 0.0, 100, 0.1, False,
+            True, True, 2000.0, 0.0, 0.0, 0.1, False,
         )
         assert f_buy == 200.0  # 2000 * 0.1 = 200
 
-        # 卖出量上限截断至不足一手（50 股 < 100，且 < avail=300），应向下取整为 0
         f_sell, _, _, _ = execute_trade_jit(
             100_000.0, pos, avail, avg, 0, -1, 300.0, 10.0,
-            True, True, 500.0, 0.0, 0.0, 0.0, 0.0, 100, 0.1, False,
+            True, True, 500.0, 0.0, 0.0, 0.1, False,
         )
-        assert f_sell == 0.0
+        assert f_sell == 50.0
 
         # 成交量 == 0.0 且 max_volume_ratio > 0 时必须拦截买与卖
         f_buy_zero_vol, _, _, _ = execute_trade_jit(
             100_000.0, pos, avail, avg, 0, 1, 500.0, 10.0,
-            True, True, 0.0, 0.0, 0.0, 0.0, 0.0, 100, 0.1, False,
+            True, True, 0.0, 0.0, 0.0, 0.1, False,
         )
         assert f_buy_zero_vol == 0.0
         f_sell_zero_vol, _, _, _ = execute_trade_jit(
             100_000.0, pos, avail, avg, 0, -1, 100.0, 10.0,
-            True, True, 0.0, 0.0, 0.0, 0.0, 0.0, 100, 0.1, False,
+            True, True, 0.0, 0.0, 0.0, 0.1, False,
         )
         assert f_sell_zero_vol == 0.0
 
@@ -154,7 +150,7 @@ class TestExecuteTradeJit:
         res = execute_bar_orders_jit(
             1000.0, pos, avail, avg, empty_i8, empty_i32, empty_f64,
             np.array([10.0]), np.array([10.0]), np.array([True]), np.array([True]),
-            empty_f64, False, 0.0, 0.0, 0.0, 0.0, 1, 0.0, False,
+            empty_f64, False, 0.0, 0.0, 0.0, False,
         )
         assert res[0] == 1000.0 and res[3].size == 0
 
@@ -185,10 +181,7 @@ class TestBacktestWeights:
                 initial_cash=100_000.0,
                 matching_mode="open",
                 commission_rate=0.0,
-                min_commission=0.0,
-                stamp_duty_rate=0.0,
                 slippage=0.0,
-                lot_size=100,
                 max_volume_ratio=0.0,
                 enable_t1=True,
             ),
@@ -218,13 +211,12 @@ class TestBacktestWeights:
             cqe.backtest.weights(over_w, panel, normalize=False)
 
         over_w_copy = over_w.copy()
-        cfg_no_pos = cqe.BacktestConfig(record_positions=False)
-        res = cqe.backtest.weights(over_w, panel, config=cfg_no_pos, normalize=True).result
-        assert res.positions_history is None
+        res = cqe.backtest.weights(over_w, panel, normalize=True).result
+        assert res.positions_history is not None
         assert res.config["normalize"] is True
         # 验证 normalize=True 不篡改调用方原数组，且与显式归一化 [0.5, 0.5] 结果完全一致
         np.testing.assert_array_equal(over_w, over_w_copy)
-        res_ref = cqe.backtest.weights(np.full((4, 2), 0.5), panel, config=cfg_no_pos, normalize=False).result
+        res_ref = cqe.backtest.weights(np.full((4, 2), 0.5), panel, normalize=False).result
         np.testing.assert_allclose(res.equity_curve, res_ref.equity_curve, rtol=0.0, atol=1e-9)
         assert res.trades.equals(res_ref.trades)
 
@@ -239,14 +231,8 @@ class TestBacktestWeights:
             cqe.BacktestConfig(matching_mode="vwap")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="commission_rate"):
             cqe.BacktestConfig(commission_rate=-0.01)
-        with pytest.raises(ValueError, match="min_commission"):
-            cqe.BacktestConfig(min_commission=-1.0)
-        with pytest.raises(ValueError, match="stamp_duty_rate"):
-            cqe.BacktestConfig(stamp_duty_rate=-0.01)
         with pytest.raises(ValueError, match="slippage"):
             cqe.BacktestConfig(slippage=1.0)
-        with pytest.raises(ValueError, match="lot_size"):
-            cqe.BacktestConfig(lot_size=True)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="max_volume_ratio"):
             cqe.BacktestConfig(max_volume_ratio=-0.1)
         with pytest.raises(TypeError, match="enable_t1"):
@@ -274,7 +260,7 @@ class TestBacktestWeights:
             else:
                 w[t, 5:] = 0.2
 
-        res = cqe.backtest.weights(w, panel, config=cqe.BacktestConfig(lot_size=1, enable_t1=True)).result
+        res = cqe.backtest.weights(w, panel, config=cqe.BacktestConfig(enable_t1=True)).result
         assert res.n_trades > 320
         assert res.benchmark is not None
         assert res.trades.height == res.n_trades
@@ -290,7 +276,7 @@ class TestBacktestWeights:
         r2 = cqe.backtest.weights(
             w2, p2,
             config=cqe.BacktestConfig(
-                matching_mode="close", commission_rate=0.0, min_commission=0.0, stamp_duty_rate=0.0, slippage=0.0
+                matching_mode="close", commission_rate=0.0, slippage=0.0
             ),
         ).result
         assert r2.positions_history is not None
@@ -312,6 +298,7 @@ class TestBacktestWeights:
             "price",
             "fee",
             "value",
+            "adj_factor",
         ]
         ef = r_empty.equity_frame
         assert ef.height == 4
@@ -325,6 +312,8 @@ class TestBacktestWeights:
             "turnover",
             "holding_count",
             "top5_weight",
+            "cum_fees",
+            "gross_nav",
             "benchmark",
         ]
         assert ef["benchmark"].null_count() == 4
@@ -350,8 +339,6 @@ class TestBacktestWeights:
                 initial_cash=100_000.0,
                 matching_mode="open",
                 commission_rate=0.0,
-                min_commission=0.0,
-                stamp_duty_rate=0.0,
                 slippage=0.0,
             ),
         ).result
@@ -365,8 +352,6 @@ class TestBacktestWeights:
                 matching_mode="close",
                 enable_t1=False,
                 commission_rate=0.0,
-                min_commission=0.0,
-                stamp_duty_rate=0.0,
                 slippage=0.0,
             ),
         ).result
@@ -480,10 +465,7 @@ class TestDualRouteParityAndBarContext:
             initial_cash=500_000.0,
             matching_mode=matching_mode,
             commission_rate=0.0003,
-            min_commission=5.0,
-            stamp_duty_rate=0.0005,
             slippage=0.0005,
-            lot_size=100,
             max_volume_ratio=0.1,
             enable_t1=True,
         )
@@ -633,8 +615,8 @@ class TestDualRouteParityAndBarContext:
             with pytest.raises(ValueError):
                 ctx.order_target_percent(0, -0.1)
 
-        res = cqe.backtest.strategy(check_errors, panel, config=cqe.BacktestConfig(record_positions=False)).result
-        assert res.positions_history is None
+        res = cqe.backtest.strategy(check_errors, panel).result
+        assert res.positions_history is not None
         assert res.n_trades == 0
         assert res.total_return == pytest.approx(0.0)
 
@@ -673,7 +655,7 @@ class TestDualRouteParityAndBarContext:
         w = np.array([[1.0], [0.0], [0.0], [0.0]])
         cfg_t1 = cqe.BacktestConfig(
             matching_mode="close", enable_t1=True,
-            commission_rate=0.0, min_commission=0.0, stamp_duty_rate=0.0, slippage=0.0,
+            commission_rate=0.0, slippage=0.0,
         )
         r_w = cqe.backtest.weights(w, panel, config=cfg_t1).result
         assert r_w.positions_history is not None
@@ -783,10 +765,7 @@ class TestCorporateActionConfigAndGuards:
             initial_cash=20_000.0,
             matching_mode="open",
             commission_rate=0.0,
-            min_commission=0.0,
-            stamp_duty_rate=0.0,
             slippage=0.0,
-            lot_size=100,
             enable_t1=True,
         )
         # t=0 发出满仓信号 -> t=1 开盘以 20 元买 1000 股 -> t=3 除权自动扩股至 2000 股（净值仍为 20,000）
@@ -822,13 +801,13 @@ class TestCorporateActionConfigAndGuards:
         assert run_s.metrics.total_realized_pnl == pytest.approx(2_000.0)
 
     def test_sell_tiny_odd_lot_clamps_fee_to_prevent_negative_cash(self):
-        # P1-7: cash=0 卖出极小额零股（成交额 2.0 < min_commission=5.0），实收费用封顶为 2.0，new_cash == 0.0
+        # cash=0 卖出时若极高费率导致 fee > 成交额，实收费用封顶为成交额，new_cash == 0.0
         pos = np.array([10.0])
         avail = np.array([10.0])
         avg = np.array([0.2])
         filled, fprice, fee, new_cash = execute_trade_jit(
             0.0, pos, avail, avg, 0, -1, 10.0, 0.2,
-            True, True, np.nan, 0.0003, 5.0, 0.0005, 0.0, 100, 0.0, True,
+            True, True, np.nan, 1.5, 0.0, 0.0, True,
         )
         assert filled == pytest.approx(10.0)
         assert fprice == pytest.approx(0.2)
@@ -909,10 +888,7 @@ class TestCorporateActionConfigAndGuards:
             initial_cash=100_000.0,
             matching_mode="open",
             commission_rate=0.0,
-            min_commission=0.0,
-            stamp_duty_rate=0.0,
             slippage=0.0,
-            lot_size=100,
             enable_t1=False,
         )
         res_w = cqe.backtest.weights(weights, panel, config=cfg).result
@@ -944,8 +920,6 @@ class TestCorporateActionConfigAndGuards:
             initial_cash=100_000.0,
             matching_mode="close",
             commission_rate=0.0,
-            min_commission=0.0,
-            stamp_duty_rate=0.0,
             slippage=0.0,
             enable_t1=True,
         )

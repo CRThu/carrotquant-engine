@@ -4,7 +4,7 @@ CarrotQuant Engine (cq.engine)
 面向 Agent 信号发掘与轻量策略研究的防未来回测引擎。
 """
 
-__version__ = "2.2.0"
+from cq.engine.version import __version__
 
 from cq.engine.api import (
     BacktestRun,
@@ -15,12 +15,16 @@ from cq.engine.api import (
     trigger,
 )
 from cq.engine.config import (
+    ENGINE_CONFIG_ENV,
     BacktestConfig,
+    BenchmarkConfig,
+    DataConfig,
     EngineConfig,
-    MetricsConfig,
     ReportConfig,
+    load_config,
 )
 from cq.engine.guard import LookaheadBiasError, check_lookahead
+from cq.engine.io import load_panel
 from cq.engine.matrix import Matrix
 from cq.engine.metrics import PerformanceMetrics
 from cq.engine.panel import Panel
@@ -48,11 +52,15 @@ __all__ = [
     "SignalContext",
     "generate_signal",
     "BarContext",
-    # 统一配置中心
+    # 统一配置中心与可选数据加载
+    "ENGINE_CONFIG_ENV",
     "EngineConfig",
+    "DataConfig",
+    "BenchmarkConfig",
     "BacktestConfig",
-    "MetricsConfig",
     "ReportConfig",
+    "load_config",
+    "load_panel",
     # 三条研究路线统一入口
     "factor",
     "trigger",

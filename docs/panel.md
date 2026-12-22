@@ -57,14 +57,14 @@ panel = panel.with_tradable(can_buy=can_buy, can_sell=can_sell)
 ## 2. `Panel` API 契约
 
 ### 构造方法与不可变增量挂载入口
-- `Panel.from_matrix(raw, *, adj_factors=None, adj_factor_col="back_adj_factor", adj_from_pre_close=False, adj_tz="UTC", benchmark=None, extra=None, can_buy=None, can_sell=None, is_tradable=None) -> Panel`
+- `Panel.from_matrix(raw, *, adj_factors=None, adj_factor_col="back_adj_factor", adj_from_pre_close=False, tz=None, benchmark=None, extra=None, can_buy=None, can_sell=None, is_tradable=None) -> Panel`
   - 仅负责构建主矩阵 `(T, N)`；平行数据源统一通过 `.add_matrix()` / `.add_event()` / `.add_field()` 链式挂载。
   - `raw`：遵循 `dates`/`symbols`/`arrays` 协议的 `cq.data.MatrixData`，必须含 `open`/`high`/`low`/`close`；其余字段自动透传至 `panel.extra`。
   - `adj_factors`：权威复权因子源，支持 `cq.data.AdjustmentFactors`（鸭子类型，`1d`/`5m`/`1m` 全周期通吃）、稀疏复权因子事件表（`pl.DataFrame`/`LazyFrame`，含 `symbol`、`timestamp`/`datetime` 与 `adj_factor_col`）或 `(T, N)` `np.ndarray`。
   - `adj_from_pre_close`：设为 `True` 时依据 `pre_close`/`preclose` 列正向累乘推导复权因子（仅日线及以上，与 `adj_factors` 互斥）。两者均省略时走快捷模式（如直接传后复权 `MatrixData`，`has_adj=False` 零拷贝共享）。
   - `benchmark`：可选 `(T,)` 1D 数组或单标的 `MatrixData`（含 `close`）。
   - `extra`：`dict[str, np.ndarray | MatrixData]`，严格只接受与主矩阵同池 `(T, N)` 或全局 `(T,)` 数组（若传 `MatrixData` 须为同标的池单字段；不再支持单标的 `M=1` 拍平，跨市场/异池/混频数据请使用 `panel.add_matrix(...)`）。
-- `Panel.from_df(df, *, adj_factor_col=None, adj_factors=None, adj_from_pre_close=False, adj_tz="UTC", extra_cols=None, benchmark=None, can_buy=None, can_sell=None, is_tradable=None) -> Panel`
+- `Panel.from_df(df, *, adj_factor_col=None, adj_factors=None, adj_from_pre_close=False, tz=None, extra_cols=None, benchmark=None, can_buy=None, can_sell=None, is_tradable=None) -> Panel`
   - 接受 Polars `DataFrame` / `LazyFrame`，仅构建主矩阵 `(T, N)`；要求包含 `symbol`、`open`/`high`/`low`/`close` 及 `timestamp` 或 `datetime`。
 - `Panel(..., matrix=..., events=..., fields=...)`（直构仅接受已对齐的 `Matrix` / `EventTable` / `FieldTable` 实例；外部数据源归一化唯一入口为下方 `add_*` 方法）。
 - **`add_*` 均为不可变浅克隆**（与 `with_tradable` 一致，共享底层 NumPy 数组，不修改原 `Panel`，必须接收返回值）：

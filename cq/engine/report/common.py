@@ -16,10 +16,17 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 import numpy as np
 import polars as pl
 
-from cq.engine.config import ReportConfig
+from cq.engine.config import (
+    EXPORT_SUMMARY_FORMATS,
+    EngineConfig,
+    ReportConfig,
+    _validate_optional_str,
+)
+from cq.engine.panel_ops import sanitize_json_value
 from cq.engine.time_utils import ts_array_to_iso_series, ts_to_iso_str
+from cq.engine.version import __version__ as ENGINE_VERSION
 
-REPORT_SCHEMA_VERSION: str = "2.0"
+REPORT_SCHEMA_VERSION: str = "1.0"
 
 DataFormat = Literal["csv", "json", "parquet"]
 
@@ -31,6 +38,52 @@ def resolve_report_config(config: Optional[ReportConfig]) -> ReportConfig:
     if not isinstance(config, ReportConfig):
         raise TypeError(f"config 必须为 ReportConfig 实例或 None，实际为 {type(config).__name__}。")
     return config
+
+
+def resolve_export_options(
+    directory: Optional[Union[str, Path]],
+    config: Optional[EngineConfig],
+    data_format: Optional[DataFormat],
+    *,
+    name: Optional[str],
+    run_name: Optional[str],
+    default_subdir: str,
+) -> Tuple[Path, ReportConfig, DataFormat, Optional[str]]:
+    """
+    统一解析 Run.export() 参数（DRY SSOT）：
+    - `config` 仅接收 `EngineConfig` 或 `None`；
+    - 显式 `directory` 直接作为落盘目录；未传时由 `config.report.dir / (name 或 run_name 或 default_subdir)` 拼出。
+    """
+    effective_name = (
+        _validate_optional_str(name, "name") if name is not None else run_name
+    )
+    if config is None:
+        report_cfg = ReportConfig()
+    elif isinstance(config, EngineConfig):
+        report_cfg = config.report
+    else:
+        raise TypeError(
+            f"config 必须为 EngineConfig 或 None，实际为 {type(config).__name__}。"
+        )
+
+    final_data_format: DataFormat = (
+        report_cfg.data_format if data_format is None else data_format
+    )
+    if directory is not None:
+        out_dir = Path(directory)
+    elif report_cfg.dir is not None:
+        subdir = effective_name if effective_name is not None else default_subdir
+        subdir_path = Path(subdir)
+        if subdir_path.is_absolute() or ".." in subdir_path.parts:
+            raise ValueError(
+                f"name 必须为相对子路径且不能包含 '..'，实际为 {subdir!r}。"
+            )
+        out_dir = Path(report_cfg.dir) / subdir_path
+    else:
+        raise ValueError(
+            "未指定导出目录：请传入 directory 参数或在 ReportConfig.dir 中配置。"
+        )
+    return out_dir, report_cfg, final_data_format, effective_name
 
 
 def _fmt(val: Any, *, pct: bool = False, digits: int = 2, comma: bool = False) -> str:
@@ -78,21 +131,131 @@ def _write_dataframe(
     return path
 
 
+def _date_bounds(dates: np.ndarray, tz: str) -> Tuple[Optional[str], Optional[str]]:
+    """从 UTC 毫秒时间戳数组提取目标时区首尾日期（空数组返回 (None, None)）"""
+    if dates.size == 0:
+        return None, None
+    return (
+        ts_to_iso_str(int(dates[0]), "%Y-%m-%d", tz=tz),
+        ts_to_iso_str(int(dates[-1]), "%Y-%m-%d", tz=tz),
+    )
+
+
+def _format_window_prefix(dates: np.ndarray, tz: str, *, html: bool = False) -> str:
+    """统一格式化报告头部日期区间前缀（MD 与 HTML 共享 SSOT）"""
+    start_d, end_d = _date_bounds(dates, tz)
+    if not (start_d and end_d):
+        return ""
+    if html:
+        return f"{escape(start_d)} ~ {escape(end_d)} | "
+    return f"**Window**: `{start_d}` ~ `{end_d}` | "
+
+
+def _to_int_or_none(val: Any) -> Optional[int]:
+    """将计数值归一化为严格 int（NaN/inf/None -> None），杜绝 1200.0 类浮点计数噪音"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    f = float(val)
+    if not np.isfinite(f):
+        return None
+    return int(round(f))
+
+
+def _monthly_matrix(
+    monthly_returns: Sequence[Dict[str, Any]],
+) -> Dict[str, List[Optional[float]]]:
+    """将 [{year, month, return}, ...] 转为按年索引的 12 月二维矩阵（缺月填 None）"""
+    if not monthly_returns:
+        return {}
+    matrix: Dict[int, List[Optional[float]]] = {}
+    for item in monthly_returns:
+        year = int(item["year"])
+        month = int(item["month"])
+        if 1 <= month <= 12:
+            row = matrix.setdefault(year, [None] * 12)
+            row[month - 1] = sanitize_json_value(item.get("return"))
+    return {str(y): matrix[y] for y in sorted(matrix.keys())}
+
+
+def _split_table(columns: Sequence[str], rows: Sequence[Sequence[Any]]) -> Dict[str, Any]:
+    """将有序二维表编码为紧凑 {columns, rows} 结构"""
+    return {"columns": list(columns), "rows": [sanitize_json_value(r) for r in rows]}
+
+
+def _is_primitive_list(obj: Any) -> bool:
+    return isinstance(obj, list) and all(
+        x is None or isinstance(x, (bool, int, float, str)) for x in obj
+    )
+
+
+def _format_json_compact(obj: Any, *, indent: int, level: int = 0) -> str:
+    """递归格式化严格 JSON：纯基础类型 1D 数组单行内联，兼顾可读性与全精度无损"""
+    if indent <= 0:
+        return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+    pad = " " * (indent * level)
+    child_pad = " " * (indent * (level + 1))
+    if isinstance(obj, dict):
+        if not obj:
+            return "{}"
+        items = [
+            f"{child_pad}{json.dumps(k, ensure_ascii=False)}: "
+            f"{_format_json_compact(v, indent=indent, level=level + 1)}"
+            for k, v in obj.items()
+        ]
+        return "{\n" + ",\n".join(items) + f"\n{pad}}}"
+    if isinstance(obj, list):
+        if not obj or _is_primitive_list(obj):
+            return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        items = [
+            f"{child_pad}{_format_json_compact(v, indent=indent, level=level + 1)}"
+            for v in obj
+        ]
+        return "[\n" + ",\n".join(items) + f"\n{pad}]"
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+
+
 def _dump_json(
     report_type: Literal["backtest", "factor", "trigger"],
-    summary: Dict[str, Any],
     *,
+    name: Optional[str] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    n_steps: int,
+    n_symbols: int,
+    tz: str,
+    config: Dict[str, Any],
+    metrics: Dict[str, Any],
+    tables: Dict[str, Any],
+    warnings: Sequence[str] = (),
     path: Optional[Union[str, Path]] = None,
     indent: int = 2,
 ) -> str:
-    """封装标准顶层信封并严格以 allow_nan=False 序列化为 JSON"""
-    payload: Dict[str, Any] = {
-        "schema_version": REPORT_SCHEMA_VERSION,
-        "report_type": report_type,
-        "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "summary": summary,
-    }
-    text = json.dumps(payload, ensure_ascii=False, indent=indent, allow_nan=False)
+    """封装统一 4 段顶层信封 (metadata / metrics / tables / warnings) 并严格以 allow_nan=False 序列化"""
+    payload = sanitize_json_value(
+        {
+            "metadata": {
+                "version": {
+                    "schema": REPORT_SCHEMA_VERSION,
+                    "engine": ENGINE_VERSION,
+                },
+                "type": report_type,
+                "name": name,
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "start": start,
+                "end": end,
+                "n_steps": int(n_steps),
+                "n_symbols": int(n_symbols),
+                "tz": tz,
+                "config": config,
+            },
+            "metrics": metrics,
+            "tables": tables,
+            "warnings": list(warnings),
+        }
+    )
+    text = _format_json_compact(payload, indent=indent)
     return _write_text(text, path)
 
 
@@ -553,26 +716,27 @@ def _export_report_bundle(
     write_html: Callable[[Path], Any],
     tables: Sequence[Tuple[str, pl.DataFrame]],
 ) -> Dict[str, Path]:
-    """统一归档三件套 (report.md/json/html) 与任意数量的明细表（DRY SSOT）"""
+    """统一归档完整摘要文件 (report.md/json/html) 与全部明细表（DRY SSOT）"""
     if data_format not in ("csv", "json", "parquet"):
         raise ValueError(
             f"data_format 必须为 'csv'、'json' 或 'parquet'，实际为 {data_format!r}。"
         )
+
     out_dir = Path(directory)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    md_path = out_dir / "report.md"
-    json_path = out_dir / "report.json"
-    html_path = out_dir / "report.html"
-    write_md(md_path)
-    write_json(json_path)
-    write_html(html_path)
-
-    files: Dict[str, Path] = {
-        "markdown": md_path,
-        "json": json_path,
-        "html": html_path,
+    files: Dict[str, Path] = {}
+    writers: Dict[str, Tuple[str, Callable[[Path], Any]]] = {
+        "markdown": ("report.md", write_md),
+        "json": ("report.json", write_json),
+        "html": ("report.html", write_html),
     }
+    for fmt_name in EXPORT_SUMMARY_FORMATS:
+        fname, writer = writers[fmt_name]
+        out_path = out_dir / fname
+        writer(out_path)
+        files[fmt_name] = out_path
+
     for name, df in tables:
         t_path = out_dir / f"{name}.{data_format}"
         _write_dataframe(df, t_path, data_format)

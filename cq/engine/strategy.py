@@ -296,10 +296,8 @@ def backtest_strategy(
     turnover = np.zeros(n_steps, dtype=np.float64)
     holding_counts = np.zeros(n_steps, dtype=np.int32)
     top5_weight = np.zeros(n_steps, dtype=np.float64)
-    exec_counts = np.zeros(4, dtype=np.int64)
-    pos_history = (
-        np.empty((n_steps, n_symbols), dtype=np.float64) if cfg.record_positions else None
-    )
+    exec_counts = np.zeros(3, dtype=np.int64)
+    pos_history = np.empty((n_steps, n_symbols), dtype=np.float64)
 
     has_vol = panel.volume is not None
     empty_vol_row = np.empty(0, dtype=np.float64)
@@ -316,12 +314,10 @@ def backtest_strategy(
     ctx = BarContext(panel, positions, available_positions, avg_costs)
     is_open_mode = cfg.matching_mode == "open"
     comm_f = float(cfg.commission_rate)
-    min_comm_f = float(cfg.min_commission)
-    stamp_f = float(cfg.stamp_duty_rate)
     slip_f = float(cfg.slippage)
-    lot_i = int(cfg.lot_size)
     max_vol_f = float(cfg.max_volume_ratio)
-    day_keys = np.ascontiguousarray(timestamps_to_day_keys(panel.dates, cfg.tz), dtype=np.int64)
+    resolved_tz = cfg.tz if cfg.tz is not None else (panel.tz or "UTC")
+    day_keys = np.ascontiguousarray(timestamps_to_day_keys(panel.dates, resolved_tz), dtype=np.int64)
 
     def _flush_orders(t: int, exec_prices: np.ndarray, fallback_prices: np.ndarray) -> None:
         nonlocal cash, total_fees
@@ -353,10 +349,7 @@ def backtest_strategy(
             vol_row,
             has_vol,
             comm_f,
-            min_comm_f,
-            stamp_f,
             slip_f,
-            lot_i,
             max_vol_f,
             cfg.enable_t1,
         )
@@ -378,8 +371,7 @@ def backtest_strategy(
         h_cnt, t5_w = compute_bar_breadth_jit(positions, avg_costs, panel.ffill_close[t], eq)
         holding_counts[t] = h_cnt
         top5_weight[t] = t5_w
-        if pos_history is not None:
-            pos_history[t] = positions
+        pos_history[t] = positions
         return eq
 
     for t in range(n_steps):
@@ -451,14 +443,13 @@ def backtest_strategy(
         matching_mode=cfg.matching_mode,
         positions_history=pos_history,
         benchmark=panel.benchmark,
-        config=cfg.to_dict(route="strategy"),
+        config=cfg.to_dict(route="strategy", tz=resolved_tz),
         holding_counts=holding_counts,
         top5_weight=top5_weight,
         execution_stats={
             "blocked_untradable": int(exec_counts[0]),
-            "clipped_lot_size": int(exec_counts[1]),
-            "clipped_cash": int(exec_counts[2]),
-            "clipped_volume": int(exec_counts[3]),
+            "clipped_cash": int(exec_counts[1]),
+            "clipped_volume": int(exec_counts[2]),
         },
         _trade_steps=t_steps,
         _trade_sym_idx=t_syms,
@@ -468,6 +459,7 @@ def backtest_strategy(
         _trade_fee=t_fees,
         _trade_adj_factor=t_adj_factors,
         _adj_high=panel.adj_high,
+        _adj_low=panel.adj_low,
         _adj_close=panel.adj_close,
         _ffill_close=panel.ffill_close,
     )

@@ -71,7 +71,8 @@ def backtest_weights(
     vol_arr = panel.volume if has_vol else _EMPTY_2D
     has_adj = panel.adj_factors is not None
     adj_arr = panel.adj_factors if has_adj else _EMPTY_2D
-    day_keys = np.ascontiguousarray(timestamps_to_day_keys(panel.dates, cfg.tz), dtype=np.int64)
+    resolved_tz = cfg.tz if cfg.tz is not None else (panel.tz or "UTC")
+    day_keys = np.ascontiguousarray(timestamps_to_day_keys(panel.dates, resolved_tz), dtype=np.int64)
 
     (
         equity_curve,
@@ -103,13 +104,9 @@ def backtest_weights(
         float(cfg.initial_cash),
         cfg.matching_mode == "open",
         float(cfg.commission_rate),
-        float(cfg.min_commission),
-        float(cfg.stamp_duty_rate),
         float(cfg.slippage),
-        int(cfg.lot_size),
         float(cfg.max_volume_ratio),
         cfg.enable_t1,
-        cfg.record_positions,
     )
 
     t_adj_factors = (
@@ -127,16 +124,15 @@ def backtest_weights(
         total_fees=float(total_fees),
         initial_cash=float(cfg.initial_cash),
         matching_mode=cfg.matching_mode,
-        positions_history=pos_history if cfg.record_positions else None,
+        positions_history=pos_history,
         benchmark=panel.benchmark,
-        config=cfg.to_dict(route="weights", normalize=normalize),
+        config=cfg.to_dict(route="weights", normalize=normalize, tz=resolved_tz),
         holding_counts=holding_counts,
         top5_weight=top5_weight,
         execution_stats={
             "blocked_untradable": int(exec_counts[0]),
-            "clipped_lot_size": int(exec_counts[1]),
-            "clipped_cash": int(exec_counts[2]),
-            "clipped_volume": int(exec_counts[3]),
+            "clipped_cash": int(exec_counts[1]),
+            "clipped_volume": int(exec_counts[2]),
         },
         _trade_steps=t_steps,
         _trade_sym_idx=t_syms,
@@ -146,6 +142,7 @@ def backtest_weights(
         _trade_fee=t_fees,
         _trade_adj_factor=t_adj_factors,
         _adj_high=panel.adj_high,
+        _adj_low=panel.adj_low,
         _adj_close=panel.adj_close,
         _ffill_close=panel.ffill_close,
     )
