@@ -8,6 +8,7 @@
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
+import warnings
 import numpy as np
 import polars as pl
 
@@ -92,8 +93,8 @@ def ts_to_iso_str(
                 # 使用 timedelta 避开 Windows CRT 对 1970 年前负时间戳抛出 OSError 的缺陷
                 dt = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=ms_int)
                 return dt.strftime(fmt)
-            except (ValueError, OSError, OverflowError):
-                return str(ts_ms)
+            except (ValueError, OSError, OverflowError) as exc:
+                raise ValueError(f"无法将时间戳 {ts_ms!r} 格式化为 UTC 字符串: {exc}") from exc
         try:
             s = pl.Series([ms_int], dtype=pl.Int64)
             return str(
@@ -159,6 +160,28 @@ def parse_offset_ms(offset: Any) -> int:
     raise TypeError(
         f"offset 必须为 int/float/timedelta/str/None，实际为: {type(offset).__name__}"
     )
+
+
+def resolve_offset_ms(
+    offset: Any,
+    *,
+    warn_negative: bool = False,
+    context: str = "",
+    stacklevel: int = 2,
+) -> int:
+    """
+    解析时间偏移量（整毫秒）；当 warn_negative=True 且偏移为负时发出单次防未来盲区提醒。
+    """
+    offset_ms = parse_offset_ms(offset)
+    if warn_negative and offset_ms < 0:
+        prefix = f"{context} " if context else ""
+        warnings.warn(
+            f"{prefix}使用了负 offset ({offset!r})：对齐结果在传入 check_lookahead 前已固化，"
+            "前缀截断自检无法捕获由此引入的前视泄漏，请确认物理可用时刻不晚于目标 Bar。",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+    return offset_ms
 
 
 def shift_timestamps_ms(ts_ms: np.ndarray, offset: Any = 0) -> np.ndarray:

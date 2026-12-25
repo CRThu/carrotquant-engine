@@ -35,6 +35,7 @@ from cq.engine.tables import EventTable, FieldTable, _collect_polars_df
 from cq.engine.time_utils import (
     extract_timestamps_series,
     parse_offset_ms,
+    resolve_offset_ms,
     timestamps_to_day_keys,
     validate_tz,
 )
@@ -86,11 +87,6 @@ def _expand_adj_factor_df(
     原生支持 1d / 5m / 1m 全周期。
     """
     df_in = _collect_polars_df(df, "adj_factors")
-    n_steps, n_symbols = int(dates.size), len(symbols)
-    out = np.ones((n_steps, n_symbols), dtype=np.float64)
-    if df_in.is_empty():
-        return out
-
     if "symbol" not in df_in.columns:
         raise ValueError("adj_factors 事件表缺失必需列: 'symbol'")
     if factor_col not in df_in.columns:
@@ -99,6 +95,11 @@ def _expand_adj_factor_df(
     ts_series = extract_timestamps_series(df_in)
     if ts_series.null_count() > 0:
         raise ValueError("adj_factors 事件表的时间列包含 null 值。")
+
+    n_steps, n_symbols = int(dates.size), len(symbols)
+    out = np.ones((n_steps, n_symbols), dtype=np.float64)
+    if df_in.is_empty():
+        return out
 
     df_std = (
         df_in.with_columns(
@@ -516,14 +517,18 @@ class Panel:
                 raise ValueError(f"events['{slot}'] 的时间轴或标的列表与 Panel 不一致。")
             et = source
         else:
+            offset_ms = resolve_offset_ms(
+                offset, warn_negative=True, context=f"events['{slot}']", stacklevel=3
+            )
             et = EventTable.from_df(
                 source,
                 self.dates,
                 self.symbols,
                 align_by=align_by,
                 tz=tz,
-                offset=offset,
+                offset=offset_ms,
                 filter_symbols=filter_symbols,
+                _warn_negative=False,
             )
         new_events = dict(self.events)
         new_events[slot] = et

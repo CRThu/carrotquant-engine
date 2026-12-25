@@ -69,10 +69,13 @@ def _horizon_table_rows(res: TriggerResult) -> List[List[str]]:
             [
                 str(h),
                 str(int(st["n_triggers"])),
+                str(_to_int_or_none(st.get("n_active_days")) or 0),
                 _fmt(st["mean_return"], pct=True),
+                _fmt(st.get("daily_mean_return"), pct=True),
                 _fmt(st.get("time_weighted_mean_return"), pct=True),
                 _fmt(st["median_return"], pct=True),
                 _fmt(st.get("t_stat")),
+                _fmt(st.get("daily_t_stat")),
                 _fmt(st["win_rate"], pct=True),
                 _fmt(st.get("time_weighted_win_rate"), pct=True),
                 _fmt(st["profit_factor"]),
@@ -125,10 +128,10 @@ def trigger_to_markdown(
         f"**Active Days**: {res.active_days} | **Peak Horizon**: `{peak_str}`",
     ]
 
-    lines.extend(["", "### 离散事件多期统计（全样本 / 月度时间等权双口径）"])
+    lines.extend(["", "### 离散事件多期统计（全样本 / 按步聚类 / 月度时间等权三口径）"])
     lines.extend(
         _md_table(
-            ["Horizon", "Triggers", "Mean Ret", "TW Mean Ret", "Median", "t-stat", "Win%", "TW Win%", "PF", "Payoff", "P10 / P90", "Avg MAE", "Avg MFE"],
+            ["Horizon", "Triggers", "Active Steps", "Mean Ret", "Step Mean", "TW Mean Ret", "Median", "t-stat", "Step t", "Win%", "TW Win%", "PF", "Payoff", "P10 / P90", "Avg MAE", "Avg MFE"],
             _horizon_table_rows(res),
         )
     )
@@ -185,12 +188,15 @@ def trigger_to_json(
     horizons_tbl: Dict[str, Any] = {
         str(h): {
             "n": _to_int_or_none(st.get("n_triggers")),
+            "active_days": _to_int_or_none(st.get("n_active_days")),
             "n_long": _to_int_or_none(st.get("n_long")),
             "n_short": _to_int_or_none(st.get("n_short")),
             "mean": st.get("mean_return"),
+            "daily_mean": st.get("daily_mean_return"),
             "median": st.get("median_return"),
             "std": st.get("std_return"),
             "t": st.get("t_stat"),
+            "daily_t": st.get("daily_t_stat"),
             "win": st.get("win_rate"),
             "pf": st.get("profit_factor"),
             "payoff": st.get("payoff_ratio"),
@@ -282,7 +288,7 @@ def trigger_to_json(
 
 def _build_horizon_table_html(res: TriggerResult) -> str:
     return _html_table(
-        ["持有期", "有效样本", "均值收益", "月度等权均值", "中位收益", "t-stat", "胜率", "月度等权胜率", "盈利因子", "赔率", "P10 / P90", "平均 MAE", "平均 MFE"],
+        ["持有期", "有效样本", "活跃步数", "均值收益", "按步等权均值", "月度等权均值", "中位收益", "t-stat", "按步聚类 t", "胜率", "月度等权胜率", "盈利因子", "赔率", "P10 / P90", "平均 MAE", "平均 MFE"],
         _horizon_table_rows(res),
         sortable=True,
     )

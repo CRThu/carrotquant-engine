@@ -42,8 +42,8 @@ panel = (
         adj_factors=factors,  # 支持 AdjustmentFactors / 稀疏事件表 DataFrame / (T, N) 矩阵
         benchmark=m_bench,
     )
-    .add_matrix("us", m_us, offset="16h")                       # MatrixData（独立标的池 (T, M)）
-    .add_matrix("us_rate", fred_df, offset="16h")               # Polars DataFrame（无 symbol 自动 M=1）
+    .add_matrix("us", m_us)                                       # usindex 已按美东 17:00 ET 入库，无需 offset
+    .add_matrix("us_rate", fred_df)                             # usrate 为观测日 00:00 ET（非发布时间），按序列先手动滞后/偏移后再挂
     .add_event("lhb", df_lhb, align_by="day", tz="Asia/Shanghai", filter_symbols=True)
     .add_event("macro", macro_df, align_by="asof", offset="8h")  # 默认 filter_symbols=False 保留跨市场/全局事件
     .add_field("concept", df_concept)
@@ -73,9 +73,9 @@ panel = panel.with_tradable(can_buy=can_buy, can_sell=can_sell)
   - `MatrixData`（鸭子类型）：按 `offset` 偏移 `source.dates` 后对各二维字段做防未来 `asof` 对齐（可选 `fields` 过滤）；
   - Polars `DataFrame` / `LazyFrame`：含 `symbol` 列按长表透视，无 `symbol` 列自动视作单标的 `M=1` 宽表，偏移后 `asof` 对齐；
   - `dict[str, np.ndarray]` 或单 `np.ndarray`：结合 `source_dates` 与可选 `symbols`（`M=1` 默认 `[name]`，`M>1` 须显式传入）统一转二维后 `asof` 对齐。
-  - **跨市场/混频偏移约定**：仅在入库时间戳不等于真实可用时刻时传 `offset`（已代表真实可用时刻时保持默认 `0`）。注意：例如 `offset="16h"` 仅适用于 `source.dates` **已是美东 `00:00` 对应的 UTC 毫秒**（EST `05:00 UTC` / EDT `04:00 UTC`）；若传入纯日期字符串 `"2024-03-08"` 按 UTC `00:00` 解析则 `+16h` 会早于美股收盘。此外，负 `offset` 在 `check_lookahead` 之前已固化入面板，前缀截断自检无法捕获由不当负偏移引入的未来泄漏。
+  - **跨市场/混频偏移约定**：仅在入库时间戳不等于真实可用时刻时传 `offset`（`usindex` 已统一为美东 `17:00 ET`、`dragon_tiger`/`inst_trade` 已统一为 `18:00 CST`，保持默认 `0` 即可；`usrate.1d.fred` 为观测归属日 `00:00 ET` 非发布时间，须按序列自行推断滞后）。若数据源确为美东 `00:00` 的 UTC 毫秒，可传 `offset="16h"`/`"17h"`；纯日期字符串 `"2024-03-08"` 按 UTC `00:00` 解析则 `+16h` 会早于美股收盘。此外，负 `offset` 在 `check_lookahead` 之前已固化入面板，前缀截断自检无法捕获由不当负偏移引入的未来泄漏（运行时会触发 `UserWarning` 提醒）。
 - `panel.add_event(name, source, *, align_by="exact", offset=0, filter_symbols=False, tz="UTC") -> Panel`（不可变返回新 `Panel`）：
-  - 支持已对齐 `EventTable` 或 Polars `DataFrame` / `LazyFrame`。`align_by="asof"` 将事件向后顺延至第一根满足 `bar_ts >= shift(event_ts, offset)` 的 Bar（原生支持 `1d`/`1m` 混频与盘后事件；注意早于 `dates[0]` 的全部历史事件都会累积挂到 `step=0`，聚合前建议按起止日预裁剪）。默认 `filter_symbols=False` 保留跨市场与全局事件；加载全市场个股事件到子标的池时建议显式传 `filter_symbols=True`。
+  - 支持已对齐 `EventTable` 或 Polars `DataFrame` / `LazyFrame`。`align_by="asof"` 将事件向后顺延至第一根满足 `bar_ts >= shift(event_ts, offset)` 的 Bar（原生支持 `1d`/`1m` 混频与盘后事件；注意早于 `dates[0]` 的全部历史事件都会累积挂到 `step=0`，聚合前建议按起止日预裁剪）。传负 `offset` 会触发 `UserWarning`（与 `add_matrix` 一致），且空表同样执行 `tz` 与 `offset` 参数校验。默认 `filter_symbols=False` 保留跨市场与全局事件；加载全市场个股事件到子标的池时建议显式传 `filter_symbols=True`。
 - `panel.add_field(name, source) -> Panel`（不可变返回新 `Panel`）：
   - 支持已对齐 `FieldTable` 或 Polars `DataFrame` / `LazyFrame`。
 

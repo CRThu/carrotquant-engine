@@ -8,7 +8,7 @@ from numba import njit
 import numpy as np
 import polars as pl
 
-from cq.engine.time_utils import shift_timestamps_ms, ts_array_to_iso_series
+from cq.engine.time_utils import resolve_offset_ms, shift_timestamps_ms, ts_array_to_iso_series
 
 
 def is_real_numeric_or_bool(dtype: np.dtype) -> bool:
@@ -409,6 +409,7 @@ def _align_asof(
     *,
     offset: Union[int, float, timedelta, str] = 0,
     fill_value: float = float("nan"),
+    _warn_negative: bool = True,
 ) -> np.ndarray:
     """
     跨表/跨市场/混频防未来 asof backward 纯数组对齐原语（仅限内部调用）。
@@ -443,7 +444,13 @@ def _align_asof(
         )
     src_arr = np.asarray(raw_arr, dtype=np.float64)
 
-    eff_src = shift_timestamps_ms(src_dates_raw, offset)
+    offset_ms = resolve_offset_ms(
+        offset,
+        warn_negative=_warn_negative,
+        context="asof 对齐",
+        stacklevel=3,
+    )
+    eff_src = shift_timestamps_ms(src_dates_raw, offset_ms)
     eff_tgt = np.ascontiguousarray(tgt_dates_raw, dtype=np.int64)
 
     if eff_src.size > 1 and not np.all(eff_src[1:] > eff_src[:-1]):

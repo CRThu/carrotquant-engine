@@ -196,6 +196,10 @@ def test_config_validation_error_branches(tmp_path: Path):
         cqe.BacktestConfig(initial_cash="100000")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="commission_rate"):
         cqe.BacktestConfig(commission_rate=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="commission_rate"):
+        cqe.BacktestConfig(commission_rate=1.0)
+    with pytest.raises(ValueError, match="commission_rate"):
+        cqe.BacktestConfig(commission_rate=1.5)
     with pytest.raises(TypeError, match="JSON 字符串"):
         cqe.BacktestConfig.from_json(tmp_path / "bt.json")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="YAML 字符串"):

@@ -13,6 +13,7 @@ from cq.engine.metrics import (
     compute_drawdown_series,
     fifo_trade_stats_jit,
 )
+from cq.engine.metrics.core import _compute_fifo_and_trade_stats
 from cq.engine.report import (
     backtest_to_html,
     backtest_to_markdown,
@@ -740,6 +741,8 @@ class TestV21MetricsConfigAndBundles:
         assert trig_env["metadata"]["version"]["schema"] == "1.0"
         assert trig_env["metadata"]["start"] is not None
         assert json.loads(trig_run.to_json())["metadata"]["type"] == "trigger"
+        assert trig_env["tables"]["horizons"]["1"]["active_days"] == 2
+        assert trig_env["tables"]["horizons"]["1"]["daily_mean"] is not None
         assert pl.read_json(trig_bundle["triggers"]).height == 2
         trig_pq = trig_run.export(tmp_path / "trig_pq", config=pq_cfg)
         assert pl.read_parquet(trig_pq["triggers"]).height == 2
@@ -1027,3 +1030,25 @@ class TestV21MetricsConfigAndBundles:
             resolve_report_config("bad")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="data_format"):
             _write_dataframe(pl.DataFrame({"a": [1]}), tmp_path / "x.bad", "xml")  # type: ignore[arg-type]
+
+        # FIFO 除权归一化严禁静默将非有限/非正 adj_factor 回退为 1.0
+        for bad_factor in (0.0, -1.0, float("nan"), float("inf")):
+            bad_res = cqe.BacktestResult(
+                dates=p.dates[:2],
+                symbols=p.symbols[:1],
+                equity_curve=np.array([100_000.0, 100_000.0]),
+                cash_curve=np.array([90_000.0, 90_000.0]),
+                turnover=np.array([0.1, 0.0]),
+                total_fees=0.0,
+                initial_cash=100_000.0,
+                matching_mode="open",
+                _trade_steps=np.array([0], dtype=np.int64),
+                _trade_sym_idx=np.array([0], dtype=np.int32),
+                _trade_side=np.array([1], dtype=np.int8),
+                _trade_shares=np.array([100.0]),
+                _trade_price=np.array([10.0]),
+                _trade_fee=np.array([0.0]),
+                _trade_adj_factor=np.array([bad_factor]),
+            )
+            with pytest.raises(ValueError, match="adj_factor 包含非有限或非正值"):
+                _compute_fifo_and_trade_stats(bad_res)

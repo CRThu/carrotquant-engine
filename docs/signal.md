@@ -143,7 +143,7 @@ series_df = res.series_frame               # 惰性逐 Bar 覆盖率与触发计
 
 ### `TriggerResult` 指标清单
 - `total_triggers` / `total_long` / `total_short` / `active_days` / `peak_horizon`（按月度时间等权收益自动选取的最优持有期）/ `trigger_counts_series` / `monthly_returns`（最优持有期月度均值收益表，供 HTML 月度热力图渲染）
-- `horizon_stats[h]`：全样本口径（`n_triggers`、`n_long`、`n_short`、`mean_return`、`median_return`、`std_return`、`t_stat`、`win_rate`、`profit_factor`、`payoff_ratio`、`p10_return`、`p90_return`、`avg_mae`、`avg_mfe`、多空拆分 `long_*`/`short_*`）与月度时间等权口径（`time_weighted_mean_return`、`time_weighted_win_rate`、`n_active_months`）
+- `horizon_stats[h]`：全样本口径（`n_triggers`、`n_long`、`n_short`、`mean_return`、`median_return`、`std_return`、`t_stat`、`win_rate`、`profit_factor`、`payoff_ratio`、`p10_return`、`p90_return`、`avg_mae`、`avg_mfe`、多空拆分 `long_*`/`short_*`）、按时间步（日）等权聚类口径（`n_active_days`、`daily_mean_return`、`daily_t_stat`；注：高频数据按 Bar 步聚类，且不消除 `h>1` 持有期重叠带来的时间序列自相关）与月度时间等权口径（`time_weighted_mean_return`、`time_weighted_win_rate`、`n_active_months`）
 - `event_study` / `filter_stats` / `cluster_stats`：`T-pre..T+post` 事件研究平均累计收益/标准误/超额路径、涨跌停/停牌拦截统计与同标的连续触发聚簇间隔统计
 - 自动诊断告警 (`warnings`)：零触发、总触发次数过少（<30 次）或不可交易拦截率过高（>10%）。
 

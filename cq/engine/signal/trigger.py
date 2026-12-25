@@ -3,7 +3,7 @@
 
 提供：
 - `TriggerResult`: 强类型离散触发评估结果容器与惰性 `triggers` / `series_frame` 明细表
-- `analyze_triggers`: 离散多空事件（-1/0/+1 或 bool）评估（触发统计、全样本/月度时间等权双口径、
+- `analyze_triggers`: 离散多空事件（-1/0/+1 或 bool）评估（触发统计、全样本/月度时间等权/按步等权聚类三口径、
   自动最优持有期、胜率/盈亏比/分位数/多空拆分、Numba 单趟持仓窗口 MAE/MFE）
 """
 
@@ -249,6 +249,8 @@ _EMPTY_HORIZON_NAN_KEYS = (
     "median_return",
     "std_return",
     "t_stat",
+    "daily_mean_return",
+    "daily_t_stat",
     "win_rate",
     "profit_factor",
     "payoff_ratio",
@@ -270,17 +272,19 @@ def _summarize_trigger_horizon(
     maes: np.ndarray,
     mfes: np.ndarray,
     dirs_v: np.ndarray,
+    steps_v: np.ndarray,
     ym_v: np.ndarray,
     n_long_h: int,
     n_short_h: int,
 ) -> Tuple[Dict[str, float], List[Dict[str, Any]]]:
-    """汇总单个持有期的全样本与月度时间等权双口径收益及 MAE/MFE 统计"""
+    """汇总单个持有期的全样本、按步（日）聚类与月度时间等权三口径收益及 MAE/MFE 统计"""
     if arr.size == 0:
         return (
             {
                 "n_triggers": 0.0,
                 "n_long": 0.0,
                 "n_short": 0.0,
+                "n_active_days": 0.0,
                 "n_active_months": 0.0,
                 **{k: float("nan") for k in _EMPTY_HORIZON_NAN_KEYS},
             },
@@ -292,6 +296,17 @@ def _summarize_trigger_horizon(
     t_stat = (
         float(mean_ret / (std_ret / np.sqrt(arr.size)))
         if (arr.size >= 2 and np.isfinite(std_ret) and std_ret > 0.0)
+        else float("nan")
+    )
+
+    # 按时间步（日）横截面等权聚合，消除多标的同日同步触发虚高池化 t-stat 的假显著性
+    uniq_steps, step_inv = np.unique(steps_v, return_inverse=True)
+    d_means = np.bincount(step_inv, weights=arr) / np.bincount(step_inv)
+    daily_mean = float(np.mean(d_means))
+    daily_std = float(np.std(d_means, ddof=1)) if uniq_steps.size >= 2 else float("nan")
+    daily_t_stat = (
+        float(daily_mean / (daily_std / np.sqrt(uniq_steps.size)))
+        if (uniq_steps.size >= 2 and np.isfinite(daily_std) and daily_std > 0.0)
         else float("nan")
     )
     wins = arr[arr > 0.0]
@@ -324,10 +339,13 @@ def _summarize_trigger_horizon(
         "n_triggers": float(arr.size),
         "n_long": float(n_long_h),
         "n_short": float(n_short_h),
+        "n_active_days": float(uniq_steps.size),
         "mean_return": mean_ret,
         "median_return": float(np.median(arr)),
         "std_return": std_ret,
         "t_stat": t_stat,
+        "daily_mean_return": daily_mean,
+        "daily_t_stat": daily_t_stat,
         "win_rate": float(np.mean(arr > 0.0)),
         "profit_factor": pf,
         "payoff_ratio": payoff,
@@ -598,6 +616,7 @@ def analyze_triggers(
             maes_full[valid_mask],
             mfes_full[valid_mask],
             trig_dir_f64[valid_mask],
+            trig_t_i64[valid_mask],
             trig_ym[valid_mask],
             int(n_long_h),
             int(n_short_h),

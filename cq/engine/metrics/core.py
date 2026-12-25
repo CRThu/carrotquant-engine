@@ -373,9 +373,14 @@ def _compute_fifo_and_trade_stats(result: BacktestResult) -> Dict[str, Any]:
     fifo_price = t_price
     if t_adj_factor.size == t_shares.size and t_adj_factor.size > 0:
         valid_f = np.isfinite(t_adj_factor) & (t_adj_factor > 0.0)
-        safe_f = np.where(valid_f, t_adj_factor, 1.0)
-        fifo_shares = np.ascontiguousarray(t_shares / safe_f, dtype=np.float64)
-        fifo_price = np.ascontiguousarray(t_price * safe_f, dtype=np.float64)
+        if not np.all(valid_f):
+            bad_idx = int(np.flatnonzero(~valid_f)[0])
+            raise ValueError(
+                f"成交明细 adj_factor 包含非有限或非正值，禁止静默回退为 1.0 "
+                f"(首条异常索引={bad_idx}, value={t_adj_factor[bad_idx]!r})。"
+            )
+        fifo_shares = np.ascontiguousarray(t_shares / t_adj_factor, dtype=np.float64)
+        fifo_price = np.ascontiguousarray(t_price * t_adj_factor, dtype=np.float64)
 
     (
         n_closed,

@@ -4,6 +4,7 @@ Panel 统一行情数据面板单元测试 (tests/unit/test_panel.py)
 
 from dataclasses import dataclass
 from typing import Dict, List
+import warnings
 import numpy as np
 import polars as pl
 import pytest
@@ -646,6 +647,54 @@ class TestUnifiedForwardAdjustmentModes:
                 close=raw_p,
                 adj_factors=null_ev,
             )
+
+        # 空稀疏复权事件表仍必须校验必需列；合法 schema 空表合法返回全 1.0
+        with pytest.raises(ValueError, match="缺失必需列: 'symbol'"):
+            Panel(
+                dates=dates,
+                symbols=["sh.600000"],
+                open=raw_p,
+                high=raw_p,
+                low=raw_p,
+                close=raw_p,
+                adj_factors=pl.DataFrame(schema={"timestamp": pl.Int64, "back_adj_factor": pl.Float64}),
+            )
+        with pytest.raises(ValueError, match="缺失复权因子列"):
+            Panel(
+                dates=dates,
+                symbols=["sh.600000"],
+                open=raw_p,
+                high=raw_p,
+                low=raw_p,
+                close=raw_p,
+                adj_factors=pl.DataFrame(schema={"timestamp": pl.Int64, "symbol": pl.String}),
+            )
+        p_empty_valid = Panel(
+            dates=dates,
+            symbols=["sh.600000"],
+            open=raw_p,
+            high=raw_p,
+            low=raw_p,
+            close=raw_p,
+            adj_factors=pl.DataFrame(
+                schema={"timestamp": pl.Int64, "symbol": pl.String, "back_adj_factor": pl.Float64}
+            ),
+        )
+        np.testing.assert_allclose(p_empty_valid.adj_factors, [[1.0], [1.0]])
+
+        # panel.add_matrix 多字段负 offset 仅触发 1 次 UserWarning 且不含私有函数名
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            p_empty_valid.add_matrix(
+                "ext",
+                {"a": np.array([[1.0], [2.0]]), "b": np.array([[3.0], [4.0]])},
+                source_dates=dates,
+                offset="-1h",
+            )
+        neg_warns = [w for w in caught if issubclass(w.category, UserWarning) and "负 offset" in str(w.message)]
+        assert len(neg_warns) == 1
+        assert "_align_asof" not in str(neg_warns[0].message)
+        assert neg_warns[0].filename == __file__
 
         # Panel.from_df 支持外部稀疏 adj_factors 与 adj_from_pre_close，且与 adj_factor_col 互斥
         kline_df = pl.DataFrame(

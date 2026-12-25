@@ -15,8 +15,10 @@ import polars as pl
 
 from cq.engine.time_utils import (
     extract_timestamps_series,
+    resolve_offset_ms,
     shift_timestamps_ms,
     timestamps_to_day_keys,
+    validate_tz,
 )
 
 _VALID_EVENT_AGGS = ("sum", "mean", "last", "first", "max", "min", "count")
@@ -103,6 +105,7 @@ class EventTable:
         tz: str = "UTC",
         offset: Union[int, float, timedelta, str] = 0,
         filter_symbols: bool = False,
+        _warn_negative: bool = True,
     ) -> "EventTable":
         """
         从 Polars DataFrame/LazyFrame 构建按 Panel 时间轴对齐的 EventTable。
@@ -118,6 +121,11 @@ class EventTable:
         """
         if align_by not in ("exact", "day", "asof"):
             raise ValueError(f"align_by 仅支持 'exact'、'day' 或 'asof'，实际为: '{align_by}'")
+        # 空表也必须完成 tz 与 offset 校验及负 offset 提醒，避免静默跳过参数错误
+        validate_tz(tz)
+        offset_ms = resolve_offset_ms(
+            offset, warn_negative=_warn_negative, context="EventTable.from_df", stacklevel=3
+        )
 
         df_in = _collect_polars_df(df, "events")
         dates_arr = np.ascontiguousarray(np.asarray(dates), dtype=np.int64)
@@ -143,7 +151,7 @@ class EventTable:
             raise ValueError("EventTable 的时间列包含 null 值。")
 
         raw_ev_ts = ts_series.to_numpy().astype(np.int64)
-        eff_ev_ts = shift_timestamps_ms(raw_ev_ts, offset)
+        eff_ev_ts = shift_timestamps_ms(raw_ev_ts, offset_ms)
 
         df_std = df_in.with_columns(
             pl.col("symbol").cast(pl.String),

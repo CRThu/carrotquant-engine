@@ -291,7 +291,9 @@ class BacktestConfig(_SerializableConfig):
             raise ValueError(
                 f"matching_mode 必须为 'open' 或 'close'，实际为 '{self.matching_mode}'。"
             )
-        _validate_finite_float(self.commission_rate, "commission_rate", min_val=0.0)
+        _validate_finite_float(
+            self.commission_rate, "commission_rate", min_val=0.0, max_val=1.0, strict_max=True
+        )
         _validate_finite_float(
             self.slippage, "slippage", min_val=0.0, max_val=1.0, strict_max=True
         )

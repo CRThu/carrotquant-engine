@@ -39,7 +39,7 @@ QuantStrategies/
 
 ### 1.1 版本内配置 `research.yaml`（每个版本目录一份，独立可复现）
 
-> 相对路径（`load_config()` 路径、`report.dir`、相对 `cqdata_config`）均按**当前工作目录（CWD）**解析，不按 YAML 或脚本所在目录自动重基。
+> 相对路径规则：经 `load_config()` / `from_file()` 加载的配置，`data.cqdata_config` 与 `report.dir` 中的相对路径以**配置文件所在目录（`_base_dir`）**为锚点解析；纯内存构造的 `EngineConfig`、显式 `run.export(directory=...)` 与传给 `load_config()` 的相对路径按**当前工作目录（CWD）**解析，绝对路径原样保留。
 
 ```yaml
 data:
@@ -148,10 +148,11 @@ df_ind = cq.data.fields.read(market="ashare", domain="industry", source="baostoc
 
 panel = (
     panel
-    # 仅在入库时间戳 != 真实可用时刻时传 offset（负 offset 不会被 check_lookahead 捕获）
-    # .add_matrix("us", m_us, offset="16h")
-    # .add_matrix("us_rate", fred_df, offset="16h")  # 无 symbol 列自动 M=1
-    .add_event("lhb", df_lhb, align_by="day", tz="Asia/Shanghai", filter_symbols=True)  # "asof" 支持 offset="3h"（早于 dates[0] 的事件挂到 step=0）
+    # usindex 已按美东 17:00 ET 入库、龙虎榜/机构已按 18:00 CST 入库，无需再传 offset；
+    # usrate.1d.fred 为观测归属日 00:00 ET（非发布时间），须先按序列自行滞后后再挂载（负 offset 会触发 UserWarning，且不会被 check_lookahead 捕获）
+    # .add_matrix("us", m_us)
+    # .add_matrix("us_rate", fred_df_lagged)  # 无 symbol 列自动 M=1
+    .add_event("lhb", df_lhb, align_by="day", tz="Asia/Shanghai", filter_symbols=True)  # 日线 open 撮合用 "day"；分钟线用 "asof"（早于 dates[0] 的事件挂到 step=0）
     .add_field("industry", df_ind)
 )
 # 手动组装主面板时可用：Panel.from_matrix(raw=m_raw, adj_factors=factors, tz="Asia/Shanghai", benchmark=m_bench)

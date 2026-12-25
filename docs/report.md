@@ -7,7 +7,7 @@
    - **JSON**：`run.to_json(config=..., path=..., indent=2)`（`BacktestRun` 支持传 `config=` 对齐指标口径），统一 4 段顶层信封（`schema: "1.0"`，严格 `allow_nan=False`，基础类型一维数组单行内联且保留全量浮点精度）：
      ```jsonc
      {
-       "metadata": {"version": {"schema": "1.0", "engine": "2.4.0"}, "type": "backtest", "name": "...", "created_at": "...", "start": "...", "end": "...", "n_steps": 1212, "n_symbols": 5, "tz": "Asia/Shanghai", "config": {...}},
+       "metadata": {"version": {"schema": "1.0", "engine": "2.6.1"}, "type": "backtest", "name": "...", "created_at": "...", "start": "...", "end": "...", "n_steps": 1212, "n_symbols": 5, "tz": "Asia/Shanghai", "config": {...}},
        "metrics": {...},   // 纯标量指标（按域分组，零数组混杂，计数值严格为 int）
        "tables": {...},    // 二维表 ({columns, rows})、monthly (年->12月矩阵) 与 horizons (按持有期聚合)
        "warnings": []

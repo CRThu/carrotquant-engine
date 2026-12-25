@@ -20,7 +20,7 @@ from cq.engine.panel_ops import (
     is_real_numeric_or_bool,
 )
 from cq.engine.tables import _collect_polars_df
-from cq.engine.time_utils import extract_timestamps_series, parse_offset_ms
+from cq.engine.time_utils import extract_timestamps_series, parse_offset_ms, resolve_offset_ms
 
 
 def _is_matrix_data_like(obj: Any) -> bool:
@@ -374,6 +374,23 @@ def _resolve_matrix_symbols(
     raise ValueError(f"{label} 为多列矩阵 (M={n_m})，请显式传入 symbols 参数。")
 
 
+def _align_source_arrays(
+    arrays: Dict[str, np.ndarray],
+    src_dates: np.ndarray,
+    target_dates: np.ndarray,
+    *,
+    offset: Any,
+    label: str,
+    stacklevel: int = 5,
+) -> Dict[str, np.ndarray]:
+    """在形状与类型校验通过后单次解析 offset（含负偏移单次告警）并统一 asof 对齐。"""
+    offset_ms = resolve_offset_ms(offset, warn_negative=True, context=label, stacklevel=stacklevel)
+    return {
+        col: _align_asof(arr, src_dates, target_dates, offset=offset_ms, _warn_negative=False)
+        for col, arr in arrays.items()
+    }
+
+
 def _normalize_matrix_source(
     name: str,
     source: Any,
@@ -410,7 +427,7 @@ def _normalize_matrix_source(
         src_dates_arr = np.asarray(source.dates)
         src_dates_len = int(src_dates_arr.size)
         expected_src_shape = (src_dates_len, len(src_symbols))
-        aligned: Dict[str, np.ndarray] = {}
+        raw_arrays: Dict[str, np.ndarray] = {}
         for f in chosen:
             arr = np.asarray(source.arrays[f])
             if arr.ndim != 2 or arr.shape != expected_src_shape:
@@ -421,7 +438,10 @@ def _normalize_matrix_source(
                 raise TypeError(
                     f"{label} 字段 '{f}' 必须为实数数值或布尔数组，实际 dtype={arr.dtype}。"
                 )
-            aligned[f] = _align_asof(arr, src_dates_arr, target_dates, offset=offset)
+            raw_arrays[f] = arr
+        aligned = _align_source_arrays(
+            raw_arrays, src_dates_arr, target_dates, offset=offset, label=label
+        )
         return Matrix(dates=target_dates, symbols=src_symbols, arrays=aligned)
 
     if isinstance(source, (pl.DataFrame, pl.LazyFrame)):
@@ -431,10 +451,9 @@ def _normalize_matrix_source(
         src_dates, src_symbols, raw_arrays = _df_to_matrix_arrays(
             df_in, name, fields=fields, symbols=symbols
         )
-        aligned = {
-            col: _align_asof(arr, src_dates, target_dates, offset=offset)
-            for col, arr in raw_arrays.items()
-        }
+        aligned = _align_source_arrays(
+            raw_arrays, src_dates, target_dates, offset=offset, label=label
+        )
         return Matrix(dates=target_dates, symbols=src_symbols, arrays=aligned)
 
     if isinstance(source, np.ndarray):
@@ -444,8 +463,10 @@ def _normalize_matrix_source(
             raise ValueError(f"{label} 为裸 ndarray 时必须提供 source_dates。")
         arr_2d = _normalize_2d_numeric(source, label)
         src_symbols = _resolve_matrix_symbols(symbols, arr_2d.shape[1], name, label)
-        aligned_arr = _align_asof(arr_2d, source_dates, target_dates, offset=offset)
-        return Matrix(dates=target_dates, symbols=src_symbols, arrays={name: aligned_arr})
+        aligned = _align_source_arrays(
+            {name: arr_2d}, source_dates, target_dates, offset=offset, label=label
+        )
+        return Matrix(dates=target_dates, symbols=src_symbols, arrays=aligned)
 
     if isinstance(source, Mapping):
         if source_dates is None:
@@ -464,10 +485,9 @@ def _normalize_matrix_source(
             norm_2d[f] = arr_2d
         assert n_m is not None
         src_symbols = _resolve_matrix_symbols(symbols, n_m, name, label)
-        aligned = {
-            f: _align_asof(arr_2d, source_dates, target_dates, offset=offset)
-            for f, arr_2d in norm_2d.items()
-        }
+        aligned = _align_source_arrays(
+            norm_2d, source_dates, target_dates, offset=offset, label=label
+        )
         return Matrix(dates=target_dates, symbols=src_symbols, arrays=aligned)
 
     raise TypeError(

@@ -64,9 +64,10 @@ def test_ts_to_iso_str():
     assert ts_to_iso_str(0) == "1970-01-01 00:00:00"
     assert ts_to_iso_str(-86_400_000) == "1969-12-31 00:00:00"
     assert ts_to_iso_str("2024-01-01") == "2024-01-01"
-    # 极端溢出毫秒时间戳触发 OSError/OverflowError 保底
+    # 极端溢出毫秒时间戳触发 OSError/OverflowError 显式抛错，禁止静默返回裸整数串
     huge_ts = 10**18
-    assert ts_to_iso_str(huge_ts) == str(huge_ts)
+    with pytest.raises(ValueError, match="格式化"):
+        ts_to_iso_str(huge_ts)
     # 非数字非字符串对象
     assert ts_to_iso_str([1, 2]) == "[1, 2]"
     # 拒绝布尔值

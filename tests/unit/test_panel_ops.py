@@ -276,13 +276,16 @@ class TestPanelOps:
         )
         assert np.all(res_1m == 10.0)
 
-        # 负 offset 示例：提前 1h 可见
-        res_neg = _align_asof(
-            np.array([10.0, 20.0]),
-            us_day,
-            cn_1m_qmt,
-            offset="-1h",
-        )
+        # 负 offset 示例：提前 1h 可见，同时必须触发 UserWarning 防呆提醒且指向调用方
+        with pytest.warns(UserWarning, match="负 offset") as rec_neg:
+            res_neg = _align_asof(
+                np.array([10.0, 20.0]),
+                us_day,
+                cn_1m_qmt,
+                offset="-1h",
+            )
+        assert len(rec_neg) == 1
+        assert rec_neg[0].filename == __file__
         assert res_neg[0] == 10.0 and res_neg[1] == 20.0
 
         # 非法数组/时间戳维度或 dtype 均 Fail-Fast

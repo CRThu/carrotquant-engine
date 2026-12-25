@@ -138,6 +138,24 @@ class TestEventTableAndFieldTable:
         assert empty_ev.total_events == 0
         assert not np.any(empty_ev.to_mask())
 
+        # 空表同样必须校验 tz 与 offset（含负 offset 告警）
+        with pytest.raises(ValueError, match="无效的 IANA 时区"):
+            EventTable.from_df(pl.DataFrame(), dates, symbols, tz="Mars/Phobos")
+        with pytest.warns(UserWarning, match="负 offset") as rec_empty:
+            EventTable.from_df(pl.DataFrame(), dates, symbols, offset="-1h")
+        assert len(rec_empty) == 1
+        assert "_align_asof" not in str(rec_empty[0].message)
+        assert rec_empty[0].filename == __file__
+
+        # panel.add_event 负 offset 告警覆盖 exact / day / asof 且指向调用方
+        p_base = Panel(dates, symbols, o, h, l, c)
+        ev_one = pl.DataFrame({"timestamp": [int(dates[1])], "symbol": ["sh.600000"], "val": [1.0]})
+        for mode in ("exact", "day", "asof"):
+            with pytest.warns(UserWarning, match="负 offset") as rec_ev:
+                p_base.add_event("e", ev_one, align_by=mode, offset="-1h")
+            assert len(rec_ev) == 1
+            assert rec_ev[0].filename == __file__
+
         # 分钟线（同日多 Bar）禁止 align_by="day"
         min_dates = np.array([1704067200000, 1704067260000, 1704067320000], dtype=np.int64)
         ev_df = pl.DataFrame({"timestamp": [1704067200000], "symbol": ["sh.600000"], "val": [1.0]})

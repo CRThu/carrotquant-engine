@@ -1115,3 +1115,52 @@ class TestLookaheadPeriodicAndSignalEdgeFixes:
             quantiles=2,
         ).result
         assert res.long_short_summary[1]["max_drawdown"] == pytest.approx(-0.20, abs=1e-12)
+
+    def test_discrete_cross_sectional_clustering(self):
+        # 4 只高相关标的在 2 个活跃步同步触发：池化 N=8，独立活跃步 N_eff=2；
+        # 步 0 四标的收益均为 +10%，步 1 四标的收益均为 +2%：
+        # 池化 std 被人为压小，按步等权聚类 daily_mean=+6%、daily_t 严格低于池化 t_stat
+        dates = np.arange(4, dtype=np.int64) * 86_400_000 + 1_704_067_200_000
+        close = np.array(
+            [
+                [10.0, 10.0, 10.0, 10.0],
+                [11.0, 11.0, 11.0, 11.0],
+                [11.22, 11.22, 11.22, 11.22],
+                [11.22, 11.22, 11.22, 11.22],
+            ],
+            dtype=np.float64,
+        )
+        panel = Panel(
+            dates=dates,
+            symbols=["s0", "s1", "s2", "s3"],
+            open=close,
+            high=close,
+            low=close,
+            close=close,
+        )
+        sig = np.zeros((4, 4), dtype=np.float64)
+        sig[0, :] = 1.0
+        sig[1, :] = 1.0
+        run = trigger.run(
+            sig,
+            panel,
+            config=EngineConfig(backtest=BacktestConfig(matching_mode="close")),
+            horizons=(1,),
+        )
+        res = run.result
+        st1 = res.horizon_stats[1]
+        assert st1["n_triggers"] == 8.0
+        assert st1["n_active_days"] == 2.0
+        assert st1["daily_mean_return"] == pytest.approx(0.06, abs=1e-12)
+        expected_daily_std = np.std([0.10, 0.02], ddof=1)
+        expected_daily_t = 0.06 / (expected_daily_std / np.sqrt(2.0))
+        assert st1["daily_t_stat"] == pytest.approx(expected_daily_t, abs=1e-10)
+        assert st1["daily_t_stat"] < st1["t_stat"]
+        json_data = json.loads(run.to_json())
+        h1_json = json_data["tables"]["horizons"]["1"]
+        assert h1_json["active_days"] == 2
+        assert h1_json["daily_mean"] == pytest.approx(0.06, abs=1e-12)
+        assert h1_json["daily_t"] == pytest.approx(expected_daily_t, abs=1e-10)
+        md = run.to_markdown()
+        assert "Active Steps" in md and "Step t" in md
+        assert "按步聚类 t" in run.to_html()
